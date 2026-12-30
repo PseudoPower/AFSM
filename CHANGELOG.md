@@ -1,3 +1,10 @@
+## 0.2.0.0
+  * Introduce `AFSM.Para`: closure-free parameterized monadic Mealy machines (`PSM m s a b`) forming a `Para` bicategory (`>>>>`, `<<<<`, `****`, `&&&&`, `++++`, `||||`, `loopPSM`, `hoistPSM`, `restatePSM`), explicit-state closure-free mode switching (`modePSM`, `SwitchState`, `switchPSM`, `dSwitchPSM`, `rSwitchPSM`, `drSwitchPSM`), `Maybe`-based event combinators, and optional `ReaderT`-based `TimedPSM` (`timePSM`, `integralPSM`, `everyPSM`).
+  * Introduce `AFSM.Snapshot`: direct JSON/Binary state persistence (`saveJSON`, `loadJSON`, `saveBinary`, `loadBinary`), zero-per-tick-closure-allocation existential `SomePSM` (`Arrow`, `ArrowChoice`, `ArrowLoop`), whole-network JSON-serializable `SnapPSM` `proc` arrows (`checkpointJSON`, `restoreJSON`), and `TimeTravel` step-indexed rewind and counterfactual `forkReplay`.
+  * Introduce `AFSM.Circuit`: typed GADT circuit reification (`CircuitF`, `Circuit`, `SnapCircuit`) with `compileCircuit`, `compileSnapCircuit`, `compileAcyclicCircuitF`, `circuitStats`, and topology rendering to Mermaid (`renderMermaid`), Graphviz DOT (`renderDot`), and ASCII (`renderASCII`).
+  * Introduce `AFSM.Concurrent`: backpressured `BoundedChan` (`TBQueue` with graceful EOF draining), lock-free versioned `LatestVar` multi-rate sampler, O(1)-space lossless `AccumChan`, and structured `StageHandle` pipelines (`spawnBoundedStage`, `withBoundedStage`, `spawnAccumStage`, `connectBoundedStages`, `spawnPeriodicSampler`, `inspectStageState`).
+  * Introduce `AFSM.Compat` and umbrella module `AFSM` for bidirectional interoperability with legacy 2016 `Control.AFSM.SM`, `Data.AFSM.SF`, and `Data.AFSM.SFM`, plus `afsm-v2-demo` and `afsm-v2-tests`.
+
 ## 0.1.4.0
   * Modernize Cabal configuration (`cabal-version: 2.4`) and compatibility for GHC 9.4 (`Semigroup (SF a b)`, `Monad Event`, safe `SFA` coercions, `-Wall` clean).
   * Expose complete `Control.AFSM.*` and `Data.AFSM.*` module trees, example executables, `-fsdl-examples` flag, and `afsm-legacy-tests` test suite.

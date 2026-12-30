@@ -2,7 +2,35 @@
 
 Because this readme file becomes so long, I moved other models to [models.md](docs/models.md), and I am able to detail each of them without worrying about the length of the article, :)
 
-## Update notes
+## AFSM v0.2 Architecture (`import AFSM`)
+
+AFSM v0.2 modernizes the 2016 explicit-storage state machine thesis into a closure-free, inspectable, serializable, and backpressure-aware architecture while preserving full backwards compatibility with `Control.AFSM.*` and `Data.AFSM.*`:
+
+| Module | Role | Key Abstractions |
+| --- | --- | --- |
+| `AFSM.Para` | Closure-free parameterized monadic Mealy machines (`Para` bicategory) | `PSM m s a b`, `>>>>`, `****`, `&&&&`, `++++`, `||||`, `loopPSM`, `modePSM`, `switchPSM`, `dSwitchPSM`, `rSwitchPSM`, `TimedPSM` |
+| `AFSM.Snapshot` | State persistence, fast existential `Arrow`, serializable `proc` networks, and counterfactual replay | `saveJSON`/`loadJSON`, `saveBinary`/`loadBinary`, `SomePSM`, `SnapPSM` (`checkpointJSON`/`restoreJSON`), `TimeTravel` (`rewindTo`, `forkReplay`) |
+| `AFSM.Circuit` | Typed GADT circuit reification, metrics, compilation, and diagram rendering | `CircuitF`, `Circuit`, `SnapCircuit`, `compileCircuit`, `compileSnapCircuit`, `circuitStats`, `renderMermaid`, `renderDot`, `renderASCII` |
+| `AFSM.Concurrent` | Backpressured & multi-rate STM signal networks | `BoundedChan`, `LatestVar`, `AccumChan`, `StageHandle`, `spawnBoundedStage`, `connectBoundedStages`, `spawnPeriodicSampler`, `inspectStageState` |
+| `AFSM.Compat` | Bidirectional adapters with 2016 `SM`, `SF`, and `SFM` | `psmToSM`, `psmToSF`, `psmToSFM`, `smToSomePSM`, `sfToSomePSM`, `sfmToSomePSM` |
+
+### Quickstart (Build, Test & Demo)
+
+```bash
+cabal build all -fsdl-examples
+cabal test --test-show-details=direct
+cabal run afsm-v2-demo
+```
+
+### Solving the 2016 `Arrow` vs `Storage` Dilemma (`SnapPSM` & `SnapCircuit`)
+
+In 2016, keeping explicit storage (`SM s a b`) meant giving up `Arrow` / `proc` notation, while hiding storage (`SF a b` / `SMH a b`) meant losing the ability to inspect or serialize state. In v0.2:
+
+* **`PSM m s a b`** keeps exact composite storage tuples `(s0, s1)` with zero per-tick closure reallocation, and represents dynamic mode switching (`SwitchState`, `modePSM`, `rSwitchPSM`) as plain serializable data.
+* **`SnapPSM m a b`** packs `(ToJSON s, FromJSON s)` witnesses inside an existential `PSM`, giving full `Category`, `Arrow`, `ArrowChoice`, `ArrowLoop`, and GHC `proc` / `rec` notation **plus** whole-network JSON checkpointing and hot-restoration (`checkpointJSON` / `restoreJSON`).
+* **`SnapCircuit m a b`** (`CircuitF (SnapPSM m) a b`) reifies `proc` blocks into a typed GADT that simultaneously renders to **Mermaid**, **Graphviz DOT**, and **ASCII** topology diagrams and compiles directly to a JSON-snapshottable `SnapPSM`.
+
+## Update notes (2016)
 
 Frankly, I still love the idea about hiding the storage, so I add one more data type `data SF a b = SF (a -> (SF a b, b))` which represents stateful functions. It is the same with `SMH`, `Circuit` and `Auto`, but I love it, and just put it beside the state machines, :)
 
