@@ -1,3 +1,6 @@
+## 0.2.1.0
+  * Introduce opt-in `AFSM.Para.Arrow`: `ParaCategory`, `ParaArrow`, `ParaArrowChoice`, and `ParaArrowLoop` typeclasses overloading standard 3-character arrow operators (`>>>`, `<<<`, `***`, `&&&`, `+++`, `|||`, `^>>`, `>>^`, `^<<`, `<<^`, `loop`) with full instances for `PSM m`, legacy 2016 `Control.AFSM.CoreType.SM`, and `StatelessArrow` adapters for standard `Control.Arrow` values (`SnapPSM`, `SomePSM`, `SnapCircuit`, `SF`, `(->)`).
+
 ## 0.2.0.0
   * Introduce `AFSM.Para`: closure-free parameterized monadic Mealy machines (`PSM m s a b`) forming a `Para` bicategory (`>>>>`, `<<<<`, `****`, `&&&&`, `++++`, `||||`, `loopPSM`, `hoistPSM`, `restatePSM`), explicit-state closure-free mode switching (`modePSM`, `SwitchState`, `switchPSM`, `dSwitchPSM` with explicit feedback-cycle docs, `rSwitchPSM`, `drSwitchPSM`), `Maybe`-based event combinators, and optional `ReaderT`-based `TimedPSM` (`timePSM`, `integralPSM`, `everyPSM` with O(log(dt/period)) phase wrapping).
   * Introduce `AFSM.Snapshot`: direct JSON/Binary state persistence (`saveJSON`, `loadJSON`, `saveBinary`, `loadBinary`), zero-per-tick-closure-allocation existential `SomePSM` (`Arrow`, `ArrowChoice`, `ArrowLoop`), whole-network JSON-serializable `SnapPSM` `proc` arrows (`checkpointJSON`, `restoreJSON`), and `TimeTravel` step-indexed rewind and counterfactual `forkReplay`.

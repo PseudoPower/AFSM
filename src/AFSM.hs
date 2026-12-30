@@ -13,6 +13,11 @@
 -- * "AFSM.Para": Closure-free parameterized monadic Mealy machines ('PSM')
 --   forming a @Para@ bicategory with explicit-state mode switching ('modePSM',
 --   'switchPSM', 'dSwitchPSM', 'rSwitchPSM') and optional 'TimedPSM'.
+-- * "AFSM.Para.Arrow" (opt-in, not re-exported here to avoid clashing with
+--   "Control.Arrow"): Standard 3-character arrow operators ('>>>', '<<<',
+--   '***', '&&&', '+++', '|||', '^>>', '>>^') overloaded for explicit-state
+--   'PSM' and legacy 'Control.AFSM.CoreType.SM' machines via 'ParaCategory',
+--   'ParaArrow', 'ParaArrowChoice', and 'ParaArrowLoop'.
 -- * "AFSM.Snapshot": Direct JSON/Binary state serialization, fast existential
 --   'SomePSM' arrows, whole-network JSON-serializable 'SnapPSM' @proc@ arrows,
 --   and 'TimeTravel' counterfactual branch replay.

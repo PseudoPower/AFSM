@@ -36,6 +36,7 @@ import AFSM
 import qualified Control.AFSM as LegacySM
 import qualified Data.AFSM.SF as LegacySF
 import qualified Data.AFSM.SFM as LegacySFM
+import ParaArrowSpec (paraArrowQuickCheckProps, paraArrowUnitTests)
 
 --------------------------------------------------------------------------------
 -- Test Domain Types (for Mode Switching & Serialization)
@@ -1000,7 +1001,7 @@ prop_compatRoundTrips xs =
 runQuickCheckSuite :: IO Bool
 runQuickCheckSuite = do
   putStrLn "\n--- Running AFSM v0.2 QuickCheck Property Suite ---"
-  results <- sequence
+  results <- sequence $
     [ quickCheckResult prop_paraAssociativity
     , quickCheckResult prop_paraIdentityLaws
     , quickCheckResult prop_delayShiftsStream
@@ -1010,7 +1011,7 @@ runQuickCheckSuite = do
     , quickCheckResult prop_namedSnapCircuitCheckpointMidStream
     , quickCheckResult prop_componentKeysUnique
     , quickCheckResult prop_compatRoundTrips
-    ]
+    ] ++ paraArrowQuickCheckProps
   pure (all isSuccessResult results)
   where
     isSuccessResult Success{} = True
@@ -1023,6 +1024,7 @@ runQuickCheckSuite = do
 allUnitTests :: Test
 allUnitTests = TestList
   [ paraUnitTests
+  , paraArrowUnitTests
   , snapshotUnitTests
   , circuitUnitTests
   , concurrentUnitTests

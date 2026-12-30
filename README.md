@@ -9,6 +9,7 @@ AFSM v0.2 modernizes the 2016 explicit-storage state machine thesis into a closu
 | Module | Role | Key Abstractions |
 | --- | --- | --- |
 | `AFSM.Para` | Closure-free parameterized monadic Mealy machines (`Para` bicategory) | `PSM m s a b`, `>>>>`, `****`, `&&&&`, `++++`, `||||`, `loopPSM`, `modePSM`, `switchPSM`, `dSwitchPSM`, `rSwitchPSM`, `TimedPSM` |
+| `AFSM.Para.Arrow` | Opt-in 3-character arrow operators overloaded for explicit-state `PSM` & legacy `SM` | `ParaCategory`, `ParaArrow`, `ParaArrowChoice`, `ParaArrowLoop`, `>>>`, `<<<`, `***`, `&&&`, `+++`, `|||`, `^>>`, `>>^`, `StatelessArrow` |
 | `AFSM.Snapshot` | State persistence, fast existential `Arrow`, serializable `proc` networks, and counterfactual replay | `saveJSON`/`loadJSON`, `saveBinary`/`loadBinary`, `SomePSM`, `SnapPSM` (`checkpointJSON`/`restoreJSON`), `TimeTravel` (`rewindTo`, `forkReplay`) |
 | `AFSM.Circuit` | Typed GADT circuit reification, metrics, compilation, and diagram rendering | `CircuitF`, `Circuit`, `SnapCircuit`, `compileCircuit`, `compileSnapCircuit`, `circuitStats`, `renderMermaid`, `renderDot`, `renderASCII` |
 | `AFSM.Concurrent` | Backpressured & multi-rate STM signal networks | `BoundedChan`, `LatestVar`, `AccumChan`, `StageHandle`, `spawnBoundedStage`, `connectBoundedStages`, `spawnPeriodicSampler`, `inspectStageState` |
@@ -24,11 +25,11 @@ cabal run afsm-v2-demo -fexamples
 cabal build all -fexamples -fsdl-examples
 ```
 
-### Solving the 2016 `Arrow` vs `Storage` Dilemma (`SnapPSM` & `SnapCircuit`)
+### Solving the 2016 `Arrow` vs `Storage` Dilemma (`ParaArrow`, `SnapPSM` & `SnapCircuit`)
 
-In 2016, keeping explicit storage (`SM s a b`) meant giving up `Arrow` / `proc` notation, while hiding storage (`SF a b` / `SMH a b`) meant losing the ability to inspect or serialize state. In v0.2:
+In 2016, keeping explicit storage (`SM s a b`) meant giving up `Arrow` / `proc` notation (and writing 4-character operators like `>>>>` / `&&&&`), while hiding storage (`SF a b` / `SMH a b`) meant losing the ability to inspect or serialize state. In v0.2:
 
-* **`PSM m s a b`** keeps exact composite storage tuples `(s0, s1)` with zero per-tick closure reallocation, and represents dynamic mode switching (`SwitchState`, `modePSM`, `rSwitchPSM`) as plain serializable data.
+* **`PSM m s a b` + `AFSM.Para.Arrow`** keeps exact composite storage tuples `(s0, s1)` with zero per-tick closure reallocation, represents dynamic mode switching (`SwitchState`, `modePSM`, `rSwitchPSM`) as plain serializable data, and provides opt-in standard 3-character operators (`>>>`, `***`, `&&&`, `+++`, `|||`, `^>>`, `>>^`, `loop`) via `ParaCategory` / `ParaArrow` / `ParaArrowChoice` / `ParaArrowLoop` (without clashing with `Prelude` or `Control.Arrow`).
 * **`SnapPSM m a b`** packs `(ToJSON s, FromJSON s)` witnesses inside an existential `PSM`, giving full `Category`, `Arrow`, `ArrowChoice`, `ArrowLoop`, and GHC `proc` / `rec` notation **plus** whole-network JSON checkpointing and hot-restoration (`checkpointJSON` / `restoreJSON`).
 * **`SnapCircuit m a b`** (`CircuitF (SnapPSM m) a b`) reifies `proc` blocks into a typed GADT that simultaneously renders to **Mermaid**, **Graphviz DOT**, and **ASCII** topology diagrams and compiles directly to a JSON-snapshottable `SnapPSM`.
 

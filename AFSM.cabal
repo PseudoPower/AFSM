@@ -1,10 +1,11 @@
 cabal-version:       2.4
 name:                AFSM
-version:             0.2.0.0
+version:             0.2.1.0
 synopsis:            Arrowized functional state machines
 description:
   Arrowized functional state machines.
   AFSM v0.2 provides closure-free parameterized monadic Mealy machines (@AFSM.Para@),
+  overloaded 3-character @ParaArrow@ operators (@AFSM.Para.Arrow@),
   whole-network JSON/Binary state persistence and time-travel (@AFSM.Snapshot@),
   typed GADT circuit reification with Mermaid/DOT/ASCII rendering (@AFSM.Circuit@),
   backpressured & multi-rate concurrent signal pipelines (@AFSM.Concurrent@),
@@ -63,6 +64,7 @@ library
   exposed-modules:
     AFSM
     AFSM.Para
+    AFSM.Para.Arrow
     AFSM.Snapshot
     AFSM.Circuit
     AFSM.Concurrent
@@ -104,6 +106,7 @@ library
     GADTs
     KindSignatures
     RankNTypes
+    TypeFamilies
   build-depends:
     base         >= 4.16  && < 5,
     aeson        >= 2.0   && < 2.4,
@@ -196,6 +199,7 @@ test-suite afsm-v2-tests
   import:              warnings
   type:                exitcode-stdio-1.0
   main-is:             V2Spec.hs
+  other-modules:       ParaArrowSpec
   hs-source-dirs:      test
   build-depends:
     base        >= 4.16  && < 5,
