@@ -2,9 +2,9 @@
 
 Because this readme file becomes so long, I moved other models to [models.md](docs/models.md), and I am able to detail each of them without worrying about the length of the article, :)
 
-## AFSM v0.3 Architecture (`import AFSM`)
+## AFSM v0.4 Architecture (`import AFSM`)
 
-AFSM v0.3 unites **glass-box explicit-state functional circuits** (`Para` bicategory + typed GADT `CircuitF`) with a **PL/formal circuit compiler stack** and a **durable/visual engineering stack**, while preserving full backwards compatibility with 2016 `Control.AFSM.*` and `Data.AFSM.*`:
+AFSM v0.4 unites **glass-box explicit-state functional circuits** (`Para` bicategory + typed GADT `CircuitF`) with a **PL/formal circuit compiler stack**, a **crash-safe durable WAL & hot-migration runtime**, and **single-source concurrent Epoch-Barrier pipelines**, while preserving full backwards compatibility with 2016 `Control.AFSM.*` and `Data.AFSM.*`:
 
 | Module | Role | Key Abstractions |
 | --- | --- | --- |
@@ -16,9 +16,11 @@ AFSM v0.3 unites **glass-box explicit-state functional circuits** (`Para` bicate
 | `AFSM.Circuit.Optimize` | Schema-preserving AST optimization and zero-unit-state compact compilation | `OptStats`, `optimizeCircuit`, `compileOptimizedNamedSnapCircuit`, `compileVerifiedCircuit` |
 | `AFSM.Verify` | Bounded BFS formal model checking with product monitor automata & minimal counterexamples | `Spec`, `always`, `stateInvariant`, `never`, `eventuallyWithin`, `checkPSM`, `checkNamedSnapCircuit`, `renderCounterexampleMermaid`, `counterexampleToTrace` |
 | `AFSM.Migrate` | Invertible component-level diffs and atomic declarative schema hot upgrades | `SnapshotDiff`, `diffSnapshots`, `applySnapshotDiff`, `invertSnapshotDiff`, `MigrationPlan`, `renameKey`, `transformKeyTyped`, `migrateAndRestoreNamed` |
+| `AFSM.Durable` | Crash-safe atomic checkpoints, JSONL delta WAL, torn-tail recovery, and auto-migrating startup | `CheckpointStore`, `fileJournalStore`, `newMemoryStore`, `DurableConfig`, `DurableRunner`, `openDurable`, `stepDurable`, `flushDurable`, `compactDurable` |
 | `AFSM.Trace` | Delta-compressed execution recording and branching counterfactual timeline trees | `CircuitRecorder`, `TraceFrame`, `BranchTrace`, `CircuitTrace`, `forkRecorderBranch`, `reconstructSnapshotAt` |
 | `AFSM.Debug.HTML` | Zero-dependency offline single-file interactive SVG time-travel circuit debugger | `CircuitGraph`, `extractCircuitGraph`, `renderDebugHTML`, `writeDebugHTML` |
 | `AFSM.Concurrent` | Backpressured & multi-rate STM signal networks | `BoundedChan`, `LatestVar`, `AccumChan`, `StageHandle`, `spawnBoundedStage`, `connectBoundedStages`, `spawnPeriodicSampler`, `inspectStageState` |
+| `AFSM.Circuit.Concurrent` | Single-source staged concurrent partitioning & Chandy-Lamport Epoch Barrier global snapshots | `StagedCircuit`, `stage`, `pipeBounded`, `parStages`, `fanoutStages`, `compilePureStaged`, `startConcurrentStaged`, `startConcurrentStagedFromSnapshot`, `triggerBarrierCheckpoint` |
 | `AFSM.Compat` | Bidirectional adapters with 2016 `SM`, `SF`, and `SFM` | `psmToSM`, `psmToSF`, `psmToSFM`, `smToSomePSM`, `sfToSomePSM`, `sfmToSomePSM` |
 
 ### Quickstart (Build, Test, Showcase & Benchmark)
@@ -28,6 +30,7 @@ cabal build all
 cabal test --test-show-details=direct
 cabal run afsm-v2-demo -fexamples
 cabal run afsm-v3-showcase -fexamples -- --write-html /tmp
+cabal run afsm-v4-durable-pipeline -fexamples
 cabal bench afsm-bench --benchmark-options="+RTS -T"
 # Optional: build all CLI + SDL2 graphical examples
 cabal build all -fexamples -fsdl-examples
@@ -35,11 +38,11 @@ cabal build all -fexamples -fsdl-examples
 
 ### Solving the 2016 `Arrow` vs `Storage` Dilemma (`ParaArrow`, `SnapPSM` & `SnapCircuit`)
 
-In 2016, keeping explicit storage (`SM s a b`) meant giving up `Arrow` / `proc` notation (and writing 4-character operators like `>>>>` / `&&&&`), while hiding storage (`SF a b` / `SMH a b`) meant losing the ability to inspect or serialize state. In v0.3:
+In 2016, keeping explicit storage (`SM s a b`) meant giving up `Arrow` / `proc` notation (and writing 4-character operators like `>>>>` / `&&&&`), while hiding storage (`SF a b` / `SMH a b`) meant losing the ability to inspect or serialize state. In v0.4:
 
 * **`PSM m s a b` + `AFSM.Para.Arrow`** keeps exact composite storage tuples `(s0, s1)` with zero per-tick closure reallocation, represents dynamic mode switching (`SwitchState`, `modePSM`, `rSwitchPSM`) as plain serializable data, and provides opt-in standard 3-character operators (`>>>`, `***`, `&&&`, `+++`, `|||`, `^>>`, `>>^`, `loop`) via `ParaCategory` / `ParaArrow` / `ParaArrowChoice` / `ParaArrowLoop` (without clashing with `Prelude` or `Control.Arrow`).
 * **`SnapPSM m a b`** packs `(ToJSON s, FromJSON s)` witnesses inside an existential `PSM`, giving full `Category`, `Arrow`, `ArrowChoice`, `ArrowLoop`, and GHC `proc` / `rec` notation **plus** whole-network JSON checkpointing and hot-restoration (`checkpointJSON` / `restoreJSON`).
-* **`SnapCircuit m a b`** (`CircuitF (SnapPSM m) a b`) reifies `proc` blocks into a single-source-of-truth GADT that simultaneously passes **static causality checking** (`AFSM.Circuit.Causality`), **schema-preserving optimization** (`AFSM.Circuit.Optimize`), **bounded BFS formal model checking** (`AFSM.Verify`), **atomic v1→v2 hot migration** (`AFSM.Migrate`), and renders directly to Mermaid, Graphviz DOT, ASCII, and an **offline interactive SVG HTML time-travel debugger** (`AFSM.Debug.HTML`).
+* **`SnapCircuit` & `StagedCircuit`** reify circuits into a single-source-of-truth GADT that simultaneously passes **static causality checking** (`AFSM.Circuit.Causality`), **schema-preserving optimization** (`AFSM.Circuit.Optimize`), **bounded BFS formal model checking** (`AFSM.Verify`), **atomic v1→v2 hot migration** (`AFSM.Migrate`), **crash-safe WAL persistence** (`AFSM.Durable`), **multi-threaded concurrent partitioning with Epoch Barrier global snapshots** (`AFSM.Circuit.Concurrent`), and renders directly to Mermaid, Graphviz DOT, ASCII, and an **offline interactive SVG HTML time-travel debugger** (`AFSM.Debug.HTML`).
 
 ## Update notes (2016)
 

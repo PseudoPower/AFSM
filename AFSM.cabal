@@ -1,10 +1,10 @@
 cabal-version:       2.4
 name:                AFSM
-version:             0.3.0.0
+version:             0.4.0.0
 synopsis:            Arrowized functional state machines
 description:
   Arrowized functional state machines.
-  AFSM v0.3 provides closure-free parameterized monadic Mealy machines (@AFSM.Para@),
+  AFSM v0.4 provides closure-free parameterized monadic Mealy machines (@AFSM.Para@),
   overloaded 3-character @ParaArrow@ operators (@AFSM.Para.Arrow@),
   whole-network JSON/Binary state persistence and time-travel (@AFSM.Snapshot@),
   typed GADT circuit reification with schema-hashed named checkpoints and Mermaid/DOT/ASCII rendering (@AFSM.Circuit@),
@@ -12,9 +12,11 @@ description:
   schema-preserving circuit optimization and compact compilation (@AFSM.Circuit.Optimize@),
   bounded BFS formal model checking with minimal counterexamples (@AFSM.Verify@),
   invertible component-level diffs and atomic schema hot migration (@AFSM.Migrate@),
+  crash-safe atomic checkpoints and delta WAL durability with automatic startup migration (@AFSM.Durable@),
   delta-compressed counterfactual trace recording (@AFSM.Trace@),
   offline single-file interactive SVG time-travel debugging (@AFSM.Debug.HTML@),
   backpressured & multi-rate concurrent signal pipelines (@AFSM.Concurrent@),
+  single-source staged concurrent circuit partitioning with Epoch Barrier global snapshots (@AFSM.Circuit.Concurrent@),
   and full backwards compatibility with 2016 @Control.AFSM@ / @Data.AFSM@ (@AFSM.Compat@).
 homepage:            https://github.com/PseudoPower/AFSM
 bug-reports:         https://github.com/PseudoPower/AFSM/issues
@@ -52,9 +54,10 @@ extra-source-files:
   examples/SFM/Elevator.hs
   examples/V2/Demo.hs
   examples/V3/Showcase.hs
+  examples/V4/DurablePipeline.hs
 
 flag examples
-  description: Build CLI example executables (afsm-v2-demo, afsm-v3-showcase, afsm-rpn, afsm-sf-rpn, afsm-sfm-elevator)
+  description: Build CLI example executables (afsm-v2-demo, afsm-v3-showcase, afsm-v4-durable-pipeline, afsm-rpn, afsm-sf-rpn, afsm-sfm-elevator)
   default:     False
   manual:      True
 
@@ -77,8 +80,10 @@ library
     AFSM.Circuit
     AFSM.Circuit.Causality
     AFSM.Circuit.Optimize
+    AFSM.Circuit.Concurrent
     AFSM.Verify
     AFSM.Migrate
+    AFSM.Durable
     AFSM.Trace
     AFSM.Debug.HTML
     AFSM.Concurrent
@@ -128,6 +133,8 @@ library
     bytestring   >= 0.11  && < 0.13,
     containers   >= 0.6.5 && < 0.9,
     deepseq      >= 1.4.6 && < 1.6,
+    directory    >= 1.3.6 && < 1.4,
+    filepath     >= 1.4.2 && < 1.6,
     profunctors  >= 5.6   && < 5.7,
     stm          >= 2.5   && < 2.6,
     transformers >= 0.5.6 && < 0.7
@@ -157,6 +164,17 @@ executable afsm-v3-showcase
     AFSM,
     aeson      >= 2.0   && < 2.4,
     containers >= 0.6.5 && < 0.9
+  ghc-options:         -threaded
+
+executable afsm-v4-durable-pipeline
+  import:              warnings
+  if !flag(examples)
+    buildable: False
+  main-is:             DurablePipeline.hs
+  hs-source-dirs:      examples/V4
+  build-depends:
+    base >= 4.16 && < 5,
+    AFSM
   ghc-options:         -threaded
 
 executable afsm-rpn
@@ -240,6 +258,7 @@ test-suite afsm-v2-tests
   other-modules:
     ParaArrowSpec
     V3Spec
+    V4Spec
   hs-source-dirs:      test
   build-depends:
     base        >= 4.16  && < 5,
@@ -250,6 +269,8 @@ test-suite afsm-v2-tests
     binary      >= 0.8.8 && < 0.9,
     bytestring  >= 0.11  && < 0.13,
     containers  >= 0.6.5 && < 0.9,
+    directory   >= 1.3.6 && < 1.4,
+    filepath    >= 1.4.2 && < 1.6,
     profunctors >= 5.6   && < 5.7,
     stm         >= 2.5   && < 2.6
   ghc-options:         -threaded

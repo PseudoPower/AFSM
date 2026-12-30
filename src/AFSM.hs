@@ -8,7 +8,7 @@
 -- Stability   :  experimental
 -- Portability :  non-portable (GHC extensions)
 --
--- Modernized umbrella API for AFSM v0.3 (/Arrowized Functional State Machines/):
+-- Modernized umbrella API for AFSM v0.4 (/Arrowized Functional State Machines/):
 --
 -- * "AFSM.Para": Closure-free parameterized monadic Mealy machines ('PSM')
 --   forming a @Para@ bicategory with explicit-state mode switching ('modePSM',
@@ -34,12 +34,17 @@
 --   minimal-length counterexample export to Mermaid and 'CircuitTrace'.
 -- * "AFSM.Migrate": Invertible component-level 'SnapshotDiff' and composable
 --   atomic schema hot upgrades ('MigrationPlan', 'migrateAndRestoreNamed').
+-- * "AFSM.Durable": Crash-safe atomic base checkpoints, JSONL delta WAL with
+--   torn-tail recovery, idempotent compaction, and automatic startup migration.
 -- * "AFSM.Trace": Delta-compressed circuit execution recording and branching
 --   counterfactual timeline trees ('CircuitRecorder', 'forkRecorderBranch').
 -- * "AFSM.Debug.HTML": Zero-dependency offline single-file interactive SVG
 --   time-travel circuit debugger ('renderDebugHTML', 'writeDebugHTML').
 -- * "AFSM.Concurrent": Backpressured 'BoundedChan', multi-rate 'LatestVar',
 --   burst-folding 'AccumChan', and structured 'StageHandle' pipelines.
+-- * "AFSM.Circuit.Concurrent": Single-source 'StagedCircuit' concurrent
+--   partitioning with atomic diamond alignment and Chandy-Lamport Epoch Barrier
+--   consistent global snapshots ('triggerBarrierCheckpoint').
 -- * "AFSM.Compat": Zero-friction bidirectional bridges with 2016 @Control.AFSM@
 --   and @Data.AFSM@.
 -----------------------------------------------------------------------------
@@ -50,8 +55,10 @@ module AFSM
   , module AFSM.Circuit
   , module AFSM.Circuit.Causality
   , module AFSM.Circuit.Optimize
+  , module AFSM.Circuit.Concurrent
   , module AFSM.Verify
   , module AFSM.Migrate
+  , module AFSM.Durable
   , module AFSM.Trace
   , module AFSM.Debug.HTML
   , module AFSM.Concurrent
@@ -60,10 +67,12 @@ module AFSM
 
 import AFSM.Circuit
 import AFSM.Circuit.Causality
+import AFSM.Circuit.Concurrent
 import AFSM.Circuit.Optimize
 import AFSM.Compat
 import AFSM.Concurrent
 import AFSM.Debug.HTML
+import AFSM.Durable
 import AFSM.Migrate
 import AFSM.Para
 import AFSM.Snapshot
