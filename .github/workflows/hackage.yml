@@ -5,30 +5,27 @@ on:
     inputs:
       mode:
         description: >-
-          Upload mode: "candidate" uploads a deletable preview at
+          Action mode: "candidate" uploads a deletable preview at
           hackage.haskell.org/package/AFSM-<ver>/candidate;
-          "publish" performs an irreversible official Hackage release.
+          "publish" performs an irreversible official Hackage release;
+          "dry-run" runs all checks, tests, sdist, and Haddock packaging without uploading.
         type: choice
         required: true
         default: candidate
         options:
           - candidate
           - publish
+          - dry-run
       upload_docs:
         description: Build and upload Haddock documentation tarball (--haddock-for-hackage)
         type: boolean
-        required: true
+        required: false
         default: true
       ghc_version:
         description: GHC version used for verification, sdist, and Haddock generation
         type: string
         required: true
         default: '9.8.4'
-      dry_run:
-        description: Run all checks, tests, sdist, and Haddock packaging without uploading to Hackage
-        type: boolean
-        required: true
-        default: false
 
 permissions:
   contents: read
@@ -43,6 +40,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Show dispatch inputs
+        run: |
+          echo "mode=${{ inputs.mode }}"
+          echo "upload_docs=${{ format('{0}', inputs.upload_docs) }}"
+          echo "ghc_version=${{ inputs.ghc_version }}"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -103,7 +106,7 @@ jobs:
 
       - name: Build Haddock documentation tarball for Hackage
         id: docs
-        if: ${{ inputs.upload_docs }}
+        if: ${{ format('{0}', inputs.upload_docs) == 'true' }}
         run: |
           set -euo pipefail
           PKG_NAME="${{ steps.package.outputs.name }}"
@@ -129,9 +132,10 @@ jobs:
           retention-days: 14
 
       - name: Upload package (and docs) to Hackage
-        if: ${{ !inputs.dry_run }}
+        if: ${{ inputs.mode != 'dry-run' }}
         env:
           HACKAGE_TOKEN: ${{ secrets.HACKAGE_TOKEN }}
+          UPLOAD_DOCS: ${{ format('{0}', inputs.upload_docs) }}
         run: |
           set -euo pipefail
           if [ -z "${HACKAGE_TOKEN}" ]; then
@@ -148,13 +152,13 @@ jobs:
           echo "Uploading ${SDIST_PATH} (mode=${MODE})..."
           if [ "${MODE}" = "publish" ]; then
             cabal upload --publish --token "${HACKAGE_TOKEN}" "${SDIST_PATH}"
-            if [ "${{ inputs.upload_docs }}" = "true" ] && [ -n "${DOCS_PATH}" ]; then
+            if [ "${UPLOAD_DOCS}" = "true" ] && [ -n "${DOCS_PATH}" ]; then
               echo "Uploading documentation ${DOCS_PATH} (mode=${MODE})..."
               cabal upload --publish --documentation --token "${HACKAGE_TOKEN}" "${DOCS_PATH}"
             fi
           else
             cabal upload --token "${HACKAGE_TOKEN}" "${SDIST_PATH}"
-            if [ "${{ inputs.upload_docs }}" = "true" ] && [ -n "${DOCS_PATH}" ]; then
+            if [ "${UPLOAD_DOCS}" = "true" ] && [ -n "${DOCS_PATH}" ]; then
               echo "Uploading documentation ${DOCS_PATH} (mode=${MODE})..."
               cabal upload --documentation --token "${HACKAGE_TOKEN}" "${DOCS_PATH}"
             fi
@@ -171,12 +175,12 @@ jobs:
             echo ""
             echo "- **Package**: \`${PKG_NAME}-${PKG_VER}\`"
             echo "- **Mode**: \`${MODE}\`"
-            echo "- **Docs uploaded**: \`${{ inputs.upload_docs }}\`"
+            echo "- **Docs uploaded**: \`${UPLOAD_DOCS}\`"
             echo "- **URL**: ${PKG_URL}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Dry-run summary
-        if: ${{ inputs.dry_run }}
+        if: ${{ inputs.mode == 'dry-run' }}
         run: |
           {
             echo "### Hackage Dry Run Succeeded"
@@ -184,5 +188,5 @@ jobs:
             echo "- **Package**: \`${{ steps.package.outputs.name }}-${{ steps.package.outputs.version }}\`"
             echo "- **sdist**: \`${{ steps.package.outputs.sdist }}\`"
             echo "- **docs**: \`${{ steps.docs.outputs.docs || 'skipped' }}\`"
-            echo "- Nothing was uploaded to Hackage because \`dry_run=true\`."
+            echo "- Nothing was uploaded to Hackage because \`mode=dry-run\`."
           } >> "$GITHUB_STEP_SUMMARY"
