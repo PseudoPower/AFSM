@@ -21,7 +21,8 @@ AFSM v0.5 unites **glass-box explicit-state functional circuits** (`Para` bicate
 | `AFSM.DST` | Seeded deterministic simulation testing with latency, drop, duplicate, and crash fault injection | `SimRng`, `SimTime`, `FaultConfig`, `defaultFaultConfig`, `chaosFaultConfig`, `DSTResult`, `runDST`, `fuzzDST` |
 | `AFSM.Rollback` | GGPO-style speculative rollback netcode with out-of-order confirmation & irreversible commit fences | `RollbackEngine`, `mkRollbackEngine`, `advancePredictedFrame`, `confirmFrameInput`, `RollbackReport` |
 | `AFSM.Kernel` | Two-level zero-UB synchronous circuit IR with exact 64-bit fixed-point, validation & composition | `KType`, `KVal`, `KExpr`, `KernelSpec`, `KFixed64`, `validateKernel`, `composeKernels`, `evalKernelStep`, `kernelToSnapCircuit` |
-| `AFSM.Codegen.C99` | Zero-UB, zero-allocation ISO C99 code generator with flat `memcpy`-snapshottable structs | `C99Output`, `emitC99` |
+| `AFSM.Kernel.JSON` | Versioned language-neutral Kernel JSON IR (`kernel/1`) + JSON Schema for non-Haskell tooling | `kernelSpecToValue`, `decodeKernelJSON`, `encodeKernelJSONPretty`, `schema/afsm-kernel-1.schema.json` |
+| `AFSM.Codegen.C99` | Zero-UB, zero-allocation ISO C99 code generator with flat `memcpy`-snapshottable structs; libc-free freestanding profile for bare-metal / ESP32 ELF apps | `C99Output`, `emitC99`, `C99Options`, `emitC99With`, `freestandingC99Options` |
 | `AFSM.Codegen.Rust` | Zero-panic, optionally `#![no_std]` Rust code generator | `RustOptions`, `defaultRustOptions`, `emitRust` |
 | `AFSM.Codegen.Wasm` | Direct zero-toolchain WebAssembly 1.0 binary compiler, WAT emitter, TypeScript `.d.ts` & JS wrapper | `WasmLayout`, `WasmOutput`, `computeWasmLayout`, `emitWasm` |
 | `AFSM.Trace` | Delta-compressed execution recording and branching counterfactual timeline trees | `CircuitRecorder`, `TraceFrame`, `BranchTrace`, `CircuitTrace`, `forkRecorderBranch`, `reconstructSnapshotAt` |
@@ -37,6 +38,10 @@ cabal build all
 cabal test --test-show-details=direct
 # Enforce live 4-way differential verification (Haskell == C99 == Rust == Wasm+JS)
 AFSM_REQUIRE_ALL_BACKENDS=1 cabal test --test-show-details=direct
+# Optionally cross-compile the freestanding C99 profile with real ESP32 toolchains
+# and check that undefined symbols stay within the ELF-app runtime allowlist
+AFSM_ESP32_RISCV_GCC=riscv32-esp-elf-gcc AFSM_ESP32_XTENSA_GCC=xtensa-esp32s3-elf-gcc \
+  AFSM_REQUIRE_ALL_BACKENDS=1 cabal test --test-show-details=direct
 cabal run afsm-v2-demo -fexamples
 cabal run afsm-v3-showcase -fexamples -- --write-html /tmp
 cabal run afsm-v4-durable-pipeline -fexamples

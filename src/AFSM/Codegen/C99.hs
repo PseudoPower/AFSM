@@ -21,11 +21,35 @@
 -- * Bit-exact parity with "AFSM.Kernel", "AFSM.Codegen.Rust", and
 --   "AFSM.Codegen.Wasm" on all wrapping, saturating, division, shift,
 --   64-bit fixed-point, and IEEE-754 floating-point edge cases.
+--
+-- === Freestanding profile ('c99Freestanding')
+--
+-- For bare-metal / dynamically loaded targets built with
+-- @-ffreestanding -nostdlib@ (e.g. ESP32 ELF apps whose loader only resolves a
+-- small allowlist of compiler-runtime symbols), the freestanding profile emits
+-- code whose only possible external references are @__udivdi3@ / @__umoddi3@
+-- (unsigned 64-bit division) and the soft-float double helpers
+-- (@__adddf3@, @__subdf3@, @__muldf3@, @__divdf3@, @__floatsidf@, and the
+-- @__eqdf2@ family). Concretely it:
+--
+-- * omits @\<string.h\>@: no @memcpy@ / @memset@ (bit casts use exact
+--   arithmetic or unions; state zeroing uses a @volatile@ byte loop that the
+--   optimiser cannot turn back into @memset@);
+-- * lowers signed 64-bit quotient / remainder to unsigned magnitude division
+--   (no @__divdi3@ / @__moddi3@);
+-- * lowers variable 64-bit shifts to 32-bit half-word shifts
+--   (no @__ashldi3@ / @__lshrdi3@ / @__ashrdi3@);
+-- * converts @int64_t@ to @double@ via two exact 32-bit halves and a single
+--   correctly rounded addition (no @__floatdidf@), preserving bit-exactness.
 -----------------------------------------------------------------------------
 
 module AFSM.Codegen.C99
   ( C99Output(..)
+  , C99Options(..)
+  , defaultC99Options
+  , freestandingC99Options
   , emitC99
+  , emitC99With
   ) where
 
 import Data.Char (toLower, toUpper)
@@ -44,9 +68,29 @@ data C99Output = C99Output
   , c99Source     :: !String
   } deriving (Eq, Show)
 
--- | Validate and compile a 'KernelSpec' into ISO C99 @.h@ and @.c@ files.
+-- | C99 code generation options.
+data C99Options = C99Options
+  { c99Freestanding :: !Bool
+    -- ^ Emit libc-free code that avoids @memcpy@ / @memset@ and the 64-bit
+    -- signed division, variable shift, and @int64 -> double@ compiler-runtime
+    -- helpers (see the module header). Semantics are bit-identical.
+  } deriving (Eq, Show)
+
+-- | Hosted ISO C99 (the historical output of 'emitC99').
+defaultC99Options :: C99Options
+defaultC99Options = C99Options { c99Freestanding = False }
+
+-- | Freestanding, libc-free ISO C99 (e.g. ESP32 @-nostdlib@ ELF apps).
+freestandingC99Options :: C99Options
+freestandingC99Options = C99Options { c99Freestanding = True }
+
+-- | Validate and compile a 'KernelSpec' into hosted ISO C99 @.h@ and @.c@ files.
 emitC99 :: KernelSpec -> Either [String] C99Output
-emitC99 rawSpec = do
+emitC99 = emitC99With defaultC99Options
+
+-- | Validate and compile a 'KernelSpec' into ISO C99 with explicit 'C99Options'.
+emitC99With :: C99Options -> KernelSpec -> Either [String] C99Output
+emitC99With opts rawSpec = do
   spec <- validateKernel rawSpec
   let name      = ksName spec
       lowerName = map toLower name
@@ -54,7 +98,7 @@ emitC99 rawSpec = do
       hName     = lowerName ++ ".h"
       cName     = lowerName ++ ".c"
   hdr <- renderHeader spec name lowerName upperName
-  src <- renderSource spec name lowerName hName
+  src <- renderSource opts spec name lowerName hName
   Right C99Output
     { c99HeaderName = hName
     , c99SourceName = cName
@@ -145,11 +189,11 @@ cType k (KEnum eName _) = k ++ "_" ++ eName
 -- Source Generation
 --------------------------------------------------------------------------------
 
-renderSource :: KernelSpec -> String -> String -> String -> Either [String] String
-renderSource spec name lowerName hName = do
-  wireLines <- mapM (renderWire spec name) (ksWires spec)
-  outLines  <- mapM (renderOut spec name) (ksOutputs spec)
-  regLines  <- mapM (renderRegNext spec name) (ksRegs spec)
+renderSource :: C99Options -> KernelSpec -> String -> String -> String -> Either [String] String
+renderSource opts spec name lowerName hName = do
+  wireLines <- mapM (renderWire opts spec name) (ksWires spec)
+  outLines  <- mapM (renderOut opts spec name) (ksOutputs spec)
+  regLines  <- mapM (renderRegNext opts spec name) (ksRegs spec)
   let initLines =
         if null (ksRegs spec)
           then ["  st->_unused = 0U;"]
@@ -158,6 +202,17 @@ renderSource spec name lowerName hName = do
         if null (ksRegs spec)
           then []
           else [ "  st->" ++ krName r ++ " = next_" ++ krName r ++ ";" | r <- ksRegs spec ]
+      freestanding = c99Freestanding opts
+      -- Zero padding bytes too, so memcmp / byte snapshots are deterministic.
+      zeroLines
+        | freestanding =
+            [ "  {"
+            , "    volatile unsigned char *afsm_p = (volatile unsigned char *)st;"
+            , "    size_t afsm_i;"
+            , "    for (afsm_i = 0; afsm_i < sizeof(*st); ++afsm_i) afsm_p[afsm_i] = 0U;"
+            , "  }"
+            ]
+        | otherwise = ["  memset(st, 0, sizeof(*st));"]
       unusedGuards =
         [ "  (void)st;" | null (ksRegs spec) ]
         ++ [ "  (void)in;" | null (ksInputs spec) ]
@@ -169,16 +224,17 @@ renderSource spec name lowerName hName = do
     , "#endif"
     , ""
     , "#include \"" ++ hName ++ "\""
-    , "#include <string.h>"
-    , ""
-    , c99RuntimeHelpers
-    , "size_t " ++ lowerName ++ "_snapshot_size(void) {"
-    , "  return sizeof(" ++ name ++ "_State);"
-    , "}"
-    , ""
-    , "void " ++ lowerName ++ "_init(" ++ name ++ "_State *st) {"
-    , "  memset(st, 0, sizeof(*st));"
     ]
+    ++ (if freestanding then [] else ["#include <string.h>"])
+    ++ [ ""
+       , c99RuntimeHelpers freestanding
+       , "size_t " ++ lowerName ++ "_snapshot_size(void) {"
+       , "  return sizeof(" ++ name ++ "_State);"
+       , "}"
+       , ""
+       , "void " ++ lowerName ++ "_init(" ++ name ++ "_State *st) {"
+       ]
+    ++ zeroLines
     ++ initLines
     ++ [ "}"
        , ""
@@ -191,19 +247,19 @@ renderSource spec name lowerName hName = do
     ++ (if null commitLines then [] else ["  /* Phase 2c: atomic state commit */"] ++ commitLines)
     ++ ["}"]
 
-renderWire :: KernelSpec -> String -> KWireDecl -> Either [String] String
-renderWire spec name w = do
-  e <- renderExpr spec name (kwExpr w)
+renderWire :: C99Options -> KernelSpec -> String -> KWireDecl -> Either [String] String
+renderWire opts spec name w = do
+  e <- renderExpr opts spec name (kwExpr w)
   Right ("  const " ++ cType name (kwType w) ++ " w_" ++ kwName w ++ " = " ++ e ++ ";")
 
-renderOut :: KernelSpec -> String -> KOutDecl -> Either [String] String
-renderOut spec name o = do
-  e <- renderExpr spec name (koExpr o)
+renderOut :: C99Options -> KernelSpec -> String -> KOutDecl -> Either [String] String
+renderOut opts spec name o = do
+  e <- renderExpr opts spec name (koExpr o)
   Right ("  out->" ++ koName o ++ " = " ++ e ++ ";")
 
-renderRegNext :: KernelSpec -> String -> KRegDecl -> Either [String] String
-renderRegNext spec name r = do
-  e <- renderExpr spec name (krNext r)
+renderRegNext :: C99Options -> KernelSpec -> String -> KRegDecl -> Either [String] String
+renderRegNext opts spec name r = do
+  e <- renderExpr opts spec name (krNext r)
   Right ("  const " ++ cType name (krType r) ++ " next_" ++ krName r ++ " = " ++ e ++ ";")
 
 renderLit :: String -> KVal -> String
@@ -233,8 +289,8 @@ showHexWord64 w =
       pad = replicate (max 0 (16 - length h)) '0'
   in pad ++ h
 
-renderExpr :: KernelSpec -> String -> KExpr -> Either [String] String
-renderExpr spec kName = go
+renderExpr :: C99Options -> KernelSpec -> String -> KExpr -> Either [String] String
+renderExpr opts spec kName = go
   where
     infer e = case typecheckExpr spec e of
       Left err -> Left [err]
@@ -269,7 +325,9 @@ renderExpr spec kName = go
           _          -> Left ["C99 codegen: invalid OpAbsSat type " ++ show tx]
         OpI32ToI64 -> Right ("((int64_t)(" ++ ex ++ "))")
         OpI64ToI32 -> Right ("afsm_i64_to_i32(" ++ ex ++ ")")
-        OpI64ToF64 -> Right ("((double)(" ++ ex ++ "))")
+        OpI64ToF64
+          | c99Freestanding opts -> Right ("afsm_i64_to_f64(" ++ ex ++ ")")
+          | otherwise            -> Right ("((double)(" ++ ex ++ "))")
         OpEnumTag  -> Right ("((int32_t)(" ++ ex ++ "))")
 
     go (EBinOp op x y) = do
@@ -343,6 +401,8 @@ renderExpr spec kName = go
         OpFSub -> Right ("((" ++ ex ++ ") - (" ++ ey ++ "))")
         OpFMul -> Right ("((" ++ ex ++ ") * (" ++ ey ++ "))")
         OpFDiv -> Right ("((" ++ ex ++ ") / (" ++ ey ++ "))")
+        _ | c99Freestanding opts, tx == KF64, Just fn <- lookup op freestandingF64Cmp ->
+              Right (fn ++ "(" ++ ex ++ ", " ++ ey ++ ")")
         OpMin  -> case tx of
           KI32       -> Right ("afsm_i32_min(" ++ ex ++ ", " ++ ey ++ ")")
           KI64       -> Right ("afsm_i64_min(" ++ ex ++ ", " ++ ey ++ ")")
@@ -372,18 +432,37 @@ renderExpr spec kName = go
 
     go (EClamp x lo hi) = go (EBinOp OpMin (EBinOp OpMax x lo) hi)
 
+-- | Freestanding f64 comparison / min / max helpers (pure integer IEEE-754
+-- bit-pattern logic; no @__ltdf2@-family libcalls).
+freestandingF64Cmp :: [(KBinOp, String)]
+freestandingF64Cmp =
+  [ (OpEq, "afsm_f64_eq"), (OpNe, "afsm_f64_ne")
+  , (OpLt, "afsm_f64_lt"), (OpLe, "afsm_f64_le")
+  , (OpGt, "afsm_f64_gt"), (OpGe, "afsm_f64_ge")
+  , (OpMin, "afsm_f64_min"), (OpMax, "afsm_f64_max")
+  ]
+
 --------------------------------------------------------------------------------
 -- Pure ISO C99 Zero-UB Runtime Helpers
 --------------------------------------------------------------------------------
 
-c99RuntimeHelpers :: String
-c99RuntimeHelpers = unlines
+c99RuntimeHelpers :: Bool -> String
+c99RuntimeHelpers freestanding = unlines $
   [ "#define AFSM_I32_MIN (-2147483647 - 1)"
   , "#define AFSM_I32_MAX (2147483647)"
   , "#define AFSM_I64_MIN (-9223372036854775807LL - 1LL)"
   , "#define AFSM_I64_MAX (9223372036854775807LL)"
   , ""
-  , "static inline int32_t afsm_u32_to_i32(uint32_t u) {"
+  ]
+  ++ (if freestanding then freestandingCastHelpers else hostedCastHelpers)
+  ++ commonHelpers1
+  ++ (if freestanding then freestandingI64DivShiftHelpers else hostedI64DivShiftHelpers)
+  ++ commonHelpers2 freestanding
+
+-- | Hosted bit-cast helpers (@memcpy@ type punning).
+hostedCastHelpers :: [String]
+hostedCastHelpers =
+  [ "static inline int32_t afsm_u32_to_i32(uint32_t u) {"
   , "  int32_t r;"
   , "  memcpy(&r, &u, sizeof(r));"
   , "  return r;"
@@ -408,7 +487,79 @@ c99RuntimeHelpers = unlines
   , "  return afsm_bits_to_f64(bits);"
   , "}"
   , ""
-  , "static inline int32_t afsm_i64_to_i32(int64_t x) {"
+  ]
+
+-- | Freestanding bit-cast helpers: exact two's-complement arithmetic for
+-- integers (compiles to a no-op) and C99 union punning for doubles.
+freestandingCastHelpers :: [String]
+freestandingCastHelpers =
+  [ "static inline int32_t afsm_u32_to_i32(uint32_t u) {"
+  , "  return (u <= 0x7fffffffU) ? (int32_t)u : ((int32_t)(u - 0x80000000U) + AFSM_I32_MIN);"
+  , "}"
+  , ""
+  , "static inline int64_t afsm_u64_to_i64(uint64_t u) {"
+  , "  return (u <= 0x7fffffffffffffffULL) ? (int64_t)u : ((int64_t)(u - 0x8000000000000000ULL) + AFSM_I64_MIN);"
+  , "}"
+  , ""
+  , "typedef union afsm_f64_bits_u { uint64_t u; double d; } afsm_f64_bits_u;"
+  , ""
+  , "static inline double afsm_bits_to_f64(uint64_t bits) {"
+  , "  afsm_f64_bits_u v;"
+  , "  v.u = bits;"
+  , "  return v.d;"
+  , "}"
+  , ""
+  , "static inline double afsm_f64_abs(double x) {"
+  , "  afsm_f64_bits_u v;"
+  , "  v.d = x;"
+  , "  v.u &= 0x7fffffffffffffffULL;"
+  , "  return v.d;"
+  , "}"
+  , ""
+  , "/* IEEE-754 comparisons on bit patterns (NaN unordered, -0.0 == +0.0). */"
+  , "static inline uint64_t afsm_f64_to_bits(double x) {"
+  , "  afsm_f64_bits_u v;"
+  , "  v.d = x;"
+  , "  return v.u;"
+  , "}"
+  , "static inline bool afsm_f64_bits_nan(uint64_t u) {"
+  , "  return (u & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL;"
+  , "}"
+  , "static inline uint64_t afsm_f64_bits_key(uint64_t u) {"
+  , "  return (u >> 63) ? ~u : (u | 0x8000000000000000ULL);"
+  , "}"
+  , "static inline bool afsm_f64_lt(double a, double b) {"
+  , "  uint64_t ua = afsm_f64_to_bits(a), ub = afsm_f64_to_bits(b);"
+  , "  if (afsm_f64_bits_nan(ua) || afsm_f64_bits_nan(ub)) return false;"
+  , "  if (((ua | ub) & 0x7fffffffffffffffULL) == 0ULL) return false;"
+  , "  return afsm_f64_bits_key(ua) < afsm_f64_bits_key(ub);"
+  , "}"
+  , "static inline bool afsm_f64_eq(double a, double b) {"
+  , "  uint64_t ua = afsm_f64_to_bits(a), ub = afsm_f64_to_bits(b);"
+  , "  if (afsm_f64_bits_nan(ua) || afsm_f64_bits_nan(ub)) return false;"
+  , "  if (((ua | ub) & 0x7fffffffffffffffULL) == 0ULL) return true;"
+  , "  return ua == ub;"
+  , "}"
+  , "static inline bool afsm_f64_ne(double a, double b) { return !afsm_f64_eq(a, b); }"
+  , "static inline bool afsm_f64_gt(double a, double b) { return afsm_f64_lt(b, a); }"
+  , "static inline bool afsm_f64_le(double a, double b) { return afsm_f64_lt(a, b) || afsm_f64_eq(a, b); }"
+  , "static inline bool afsm_f64_ge(double a, double b) { return afsm_f64_le(b, a); }"
+  , ""
+  , "/* Exact int64 -> double: hi * 2^32 and lo are both exactly representable,"
+  , "   so the single final addition yields the correctly rounded result. */"
+  , "static inline double afsm_i64_to_f64(int64_t x) {"
+  , "  uint64_t u = (uint64_t)x;"
+  , "  uint32_t lo = (uint32_t)u;"
+  , "  int32_t hi = afsm_u32_to_i32((uint32_t)(u >> 32));"
+  , "  double dlo = (double)(int32_t)(lo >> 1) * 2.0 + (double)(int32_t)(lo & 1U);"
+  , "  return (double)hi * 4294967296.0 + dlo;"
+  , "}"
+  , ""
+  ]
+
+commonHelpers1 :: [String]
+commonHelpers1 =
+  [ "static inline int32_t afsm_i64_to_i32(int64_t x) {"
   , "  return afsm_u32_to_i32((uint32_t)((uint64_t)x));"
   , "}"
   , ""
@@ -547,7 +698,12 @@ c99RuntimeHelpers = unlines
   , "  }"
   , "  return (int64_t)mag;"
   , "}"
-  , "static inline int64_t afsm_i64_safe_quot(int64_t a, int64_t b) {"
+  ]
+
+-- | Hosted signed 64-bit division and variable shifts (native operators).
+hostedI64DivShiftHelpers :: [String]
+hostedI64DivShiftHelpers =
+  [ "static inline int64_t afsm_i64_safe_quot(int64_t a, int64_t b) {"
   , "  if (b == 0) return 0;"
   , "  if (a == AFSM_I64_MIN && b == -1) return AFSM_I64_MAX;"
   , "  return a / b;"
@@ -568,8 +724,68 @@ c99RuntimeHelpers = unlines
   , "  uint64_t u = (uint64_t)a;"
   , "  return (a < 0) ? afsm_u64_to_i64(~((~u) >> k)) : afsm_u64_to_i64(u >> k);"
   , "}"
-  , "static inline int64_t afsm_i64_min(int64_t a, int64_t b) { return (a < b) ? a : b; }"
-  , "static inline int64_t afsm_i64_max(int64_t a, int64_t b) { return (a > b) ? a : b; }"
-  , "static inline double afsm_f64_min(double a, double b) { return (a < b) ? a : b; }"
-  , "static inline double afsm_f64_max(double a, double b) { return (a > b) ? a : b; }"
   ]
+
+-- | Freestanding signed 64-bit division (unsigned magnitudes, so only
+-- @__udivdi3@ / @__umoddi3@ may be referenced) and variable shifts built from
+-- 32-bit half-word shifts (no @__ashldi3@ / @__lshrdi3@ / @__ashrdi3@).
+freestandingI64DivShiftHelpers :: [String]
+freestandingI64DivShiftHelpers =
+  [ "static inline uint64_t afsm_i64_mag(int64_t a) {"
+  , "  return (a < 0) ? (0ULL - (uint64_t)a) : (uint64_t)a;"
+  , "}"
+  , "static inline int64_t afsm_i64_safe_quot(int64_t a, int64_t b) {"
+  , "  uint64_t q;"
+  , "  if (b == 0) return 0;"
+  , "  if (a == AFSM_I64_MIN && b == -1) return AFSM_I64_MAX;"
+  , "  q = afsm_i64_mag(a) / afsm_i64_mag(b);"
+  , "  return ((a < 0) != (b < 0)) ? afsm_u64_to_i64(0ULL - q) : afsm_u64_to_i64(q);"
+  , "}"
+  , "static inline int64_t afsm_i64_safe_rem(int64_t a, int64_t b) {"
+  , "  uint64_t r;"
+  , "  if (b == 0) return 0;"
+  , "  if (a == AFSM_I64_MIN && b == -1) return 0;"
+  , "  r = afsm_i64_mag(a) % afsm_i64_mag(b);"
+  , "  return (a < 0) ? afsm_u64_to_i64(0ULL - r) : afsm_u64_to_i64(r);"
+  , "}"
+  , "static inline uint64_t afsm_u64_shl_var(uint64_t x, uint32_t k) {"
+  , "  uint32_t lo = (uint32_t)x;"
+  , "  uint32_t hi = (uint32_t)(x >> 32);"
+  , "  if (k == 0U) return x;"
+  , "  if (k >= 32U) { hi = lo << (k - 32U); lo = 0U; }"
+  , "  else { hi = (hi << k) | (lo >> (32U - k)); lo = lo << k; }"
+  , "  return (((uint64_t)hi) << 32) | (uint64_t)lo;"
+  , "}"
+  , "static inline uint64_t afsm_u64_shr_var(uint64_t x, uint32_t k) {"
+  , "  uint32_t lo = (uint32_t)x;"
+  , "  uint32_t hi = (uint32_t)(x >> 32);"
+  , "  if (k == 0U) return x;"
+  , "  if (k >= 32U) { lo = hi >> (k - 32U); hi = 0U; }"
+  , "  else { lo = (lo >> k) | (hi << (32U - k)); hi = hi >> k; }"
+  , "  return (((uint64_t)hi) << 32) | (uint64_t)lo;"
+  , "}"
+  , "static inline int64_t afsm_i64_shl(int64_t a, int64_t b) {"
+  , "  return afsm_u64_to_i64(afsm_u64_shl_var((uint64_t)a, (uint32_t)(((uint64_t)b) & 63ULL)));"
+  , "}"
+  , "static inline int64_t afsm_i64_shr_logical(int64_t a, int64_t b) {"
+  , "  return afsm_u64_to_i64(afsm_u64_shr_var((uint64_t)a, (uint32_t)(((uint64_t)b) & 63ULL)));"
+  , "}"
+  , "static inline int64_t afsm_i64_shr_arith(int64_t a, int64_t b) {"
+  , "  uint32_t k = (uint32_t)(((uint64_t)b) & 63ULL);"
+  , "  uint64_t u = (uint64_t)a;"
+  , "  return (a < 0) ? afsm_u64_to_i64(~afsm_u64_shr_var(~u, k)) : afsm_u64_to_i64(afsm_u64_shr_var(u, k));"
+  , "}"
+  ]
+
+commonHelpers2 :: Bool -> [String]
+commonHelpers2 freestanding =
+  [ "static inline int64_t afsm_i64_min(int64_t a, int64_t b) { return (a < b) ? a : b; }"
+  , "static inline int64_t afsm_i64_max(int64_t a, int64_t b) { return (a > b) ? a : b; }"
+  ]
+  ++ (if freestanding
+        then [ "static inline double afsm_f64_min(double a, double b) { return afsm_f64_lt(a, b) ? a : b; }"
+             , "static inline double afsm_f64_max(double a, double b) { return afsm_f64_lt(b, a) ? a : b; }"
+             ]
+        else [ "static inline double afsm_f64_min(double a, double b) { return (a < b) ? a : b; }"
+             , "static inline double afsm_f64_max(double a, double b) { return (a > b) ? a : b; }"
+             ])

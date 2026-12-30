@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/PseudoPower/AFSM/schema/afsm-kernel-1.schema.json",
+  "title": "AFSM Kernel JSON IR (kernel/1)",
+  "description": "Language-neutral interchange format for AFSM.Kernel.KernelSpec synchronous circuits. Decoding is structural; identifier, typing and acyclicity rules are enforced by AFSM's validateKernel. Keys starting with '$' are annotations and ignored everywhere.",
+  "type": "object",
+  "required": ["afsm", "name"],
+  "properties": {
+    "afsm": { "const": "kernel/1" },
+    "name": { "$ref": "#/$defs/ident" },
+    "enums": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "ctors"],
+        "properties": {
+          "name": { "$ref": "#/$defs/ident" },
+          "ctors": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ident" } }
+        },
+        "patternProperties": { "^\\$": true },
+        "additionalProperties": false
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "type"],
+        "properties": {
+          "name": { "$ref": "#/$defs/ident" },
+          "type": { "$ref": "#/$defs/type" }
+        },
+        "patternProperties": { "^\\$": true },
+        "additionalProperties": false
+      }
+    },
+    "regs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "type", "init", "next"],
+        "properties": {
+          "name": { "$ref": "#/$defs/ident" },
+          "type": { "$ref": "#/$defs/type" },
+          "init": { "$ref": "#/$defs/literal" },
+          "next": { "$ref": "#/$defs/expr" }
+        },
+        "patternProperties": { "^\\$": true },
+        "additionalProperties": false
+      }
+    },
+    "wires": { "type": "array", "items": { "$ref": "#/$defs/exprDecl" } },
+    "outputs": { "type": "array", "items": { "$ref": "#/$defs/exprDecl" } }
+  },
+  "patternProperties": { "^\\$": true },
+  "additionalProperties": false,
+
+  "$defs": {
+    "ident": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+
+    "int64": {
+      "description": "64-bit signed integer: a JSON number when |n| <= 2^53-1, otherwise a decimal string (both accepted on input).",
+      "oneOf": [
+        { "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 },
+        { "type": "string", "pattern": "^\\s*-?[0-9]+\\s*$" }
+      ]
+    },
+
+    "type": {
+      "oneOf": [
+        { "enum": ["bool", "i32", "i64", "f64"] },
+        {
+          "type": "object", "required": ["fixed64"],
+          "properties": { "fixed64": { "type": "integer", "minimum": 1, "maximum": 2147483647 } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false
+        },
+        {
+          "type": "object", "required": ["enum"],
+          "properties": { "enum": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false
+        }
+      ]
+    },
+
+    "literal": {
+      "oneOf": [
+        { "type": "object", "required": ["bool"], "properties": { "bool": { "type": "boolean" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["i32"], "properties": { "i32": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["i64"], "properties": { "i64": { "$ref": "#/$defs/int64" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["fixed64", "scale"],
+          "description": "Scaled fixed-point: real value = fixed64 / scale.",
+          "properties": { "fixed64": { "$ref": "#/$defs/int64" }, "scale": { "type": "integer", "minimum": 1, "maximum": 2147483647 } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["f64"],
+          "properties": {
+            "f64": {
+              "oneOf": [
+                { "type": "number" },
+                { "type": "object", "required": ["bits"],
+                  "description": "Raw IEEE-754 bit pattern (used for NaN, infinities and -0.0).",
+                  "properties": { "bits": { "type": "string", "pattern": "^[0-9a-fA-F]{1,16}$" } },
+                  "additionalProperties": false }
+              ]
+            }
+          },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["enum"],
+          "properties": {
+            "enum": { "$ref": "#/$defs/ident" },
+            "ctor": { "$ref": "#/$defs/ident" },
+            "tag": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+          },
+          "oneOf": [ { "required": ["ctor"] }, { "required": ["tag"] } ],
+          "patternProperties": { "^\\$": true }, "additionalProperties": false }
+      ]
+    },
+
+    "unop": { "enum": ["not", "negWrap", "negSat", "absSat", "i32ToI64", "i64ToI32", "i64ToF64", "enumTag"] },
+
+    "binop": {
+      "enum": [
+        "addWrap", "subWrap", "mulWrap", "addSat", "subSat", "mulSat", "safeQuot", "safeRem",
+        "bitAnd", "bitOr", "bitXor", "shl", "shrLogical", "shrArith",
+        "fAdd", "fSub", "fMul", "fDiv", "min", "max",
+        "eq", "ne", "lt", "le", "gt", "ge", "and", "or"
+      ]
+    },
+
+    "expr": {
+      "oneOf": [
+        { "type": "object", "required": ["lit"], "properties": { "lit": { "$ref": "#/$defs/literal" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["in"], "properties": { "in": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["reg"], "description": "Register value from the previous tick.",
+          "properties": { "reg": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["wire"], "properties": { "wire": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["op", "x"],
+          "properties": { "op": { "$ref": "#/$defs/unop" }, "x": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["op", "a", "b"],
+          "properties": { "op": { "$ref": "#/$defs/binop" }, "a": { "$ref": "#/$defs/expr" }, "b": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["op", "scale", "a", "b"],
+          "description": "Exact saturating fixed-point multiply trunc(a*b/scale).",
+          "properties": {
+            "op": { "const": "fixedMulSat" },
+            "scale": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            "a": { "$ref": "#/$defs/expr" }, "b": { "$ref": "#/$defs/expr" }
+          },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["if", "then", "else"],
+          "properties": { "if": { "$ref": "#/$defs/expr" }, "then": { "$ref": "#/$defs/expr" }, "else": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["clamp", "lo", "hi"],
+          "properties": { "clamp": { "$ref": "#/$defs/expr" }, "lo": { "$ref": "#/$defs/expr" }, "hi": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false }
+      ]
+    },
+
+    "exprDecl": {
+      "type": "object",
+      "required": ["name", "type", "expr"],
+      "properties": {
+        "name": { "$ref": "#/$defs/ident" },
+        "type": { "$ref": "#/$defs/type" },
+        "expr": { "$ref": "#/$defs/expr" }
+      },
+      "patternProperties": { "^\\$": true },
+      "additionalProperties": false
+    }
+  }
+}
