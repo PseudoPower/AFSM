@@ -556,7 +556,13 @@ switchPSM (PSM s0Init step0) mkS1 step1 =
 --
 -- On the tick where @Just e@ is emitted, outputs @b0@ from the first machine
 -- and transitions state to @InSecond (mkS1 e)@ so the second machine takes over
--- starting on the next tick. Safe inside 'loopPSM' feedback cycles.
+-- starting on the next tick.
+--
+-- Because the first machine's event @me@ is scrutinized before returning @b0@
+-- (and @mkS1 e@ is forced to WHNF), this breaks instantaneous dependency of the
+-- __second__ machine on the current input @a@ during the switch tick, but does
+-- __not__ break a 'loopPSM' cycle where @me@ itself depends instantaneously on
+-- @b0@.
 dSwitchPSM
   :: Monad m
   => PSM m s0 a (b, Maybe e)
@@ -664,19 +670,34 @@ integralPSM x0 = PSM x0 $ \acc v -> do
   let !acc' = acc + v * dt
   pure (acc', acc')
 
--- | Periodic timer emitting @Just ()@ every @period@ units of elapsed time,
--- preserving fractional phase remainder across ticks.
+-- | Periodic timer emitting at most one @Just ()@ per tick whenever elapsed
+-- time crosses @period@, preserving fractional phase remainder across ticks.
+--
+-- Uses O(log(dt \/ period)) exponential phase wrapping without requiring 'Real'
+-- or 'Fractional', ignores non-positive @dt@ to keep elapsed phase
+-- non-negative, and resets phase to @0@ if IEEE-754 precision loss prevents
+-- subtraction from shrinking @x@.
 everyPSM :: (Monad m, Ord d, Num d) => d -> TimedPSM d m d a (Maybe ())
 everyPSM period = PSM 0 $ \elapsed _ -> do
   dt <- ask
   if period <= 0
     then pure (elapsed, Nothing)
     else do
-      let !acc = elapsed + dt
+      let !acc = if dt > 0 then elapsed + dt else elapsed
       if acc >= period
         then let !remPhase = wrapPhase acc in pure (remPhase, Just ())
         else pure (acc, Nothing)
   where
     wrapPhase !x
-      | x >= period = wrapPhase (x - period)
-      | otherwise   = x
+      | x < period = x
+      | otherwise  =
+          let !step = largestPow2 period x
+              !x'   = x - step
+          in if x' < x
+               then wrapPhase x'
+               else 0
+
+    largestPow2 !p !target
+      | let !p2 = p + p
+      , p2 > p && p2 <= target = largestPow2 p2 target
+      | otherwise              = p

@@ -37,6 +37,7 @@ module AFSM.Concurrent
   , closeBoundedChanIO
   , writeBoundedChan
   , tryWriteBoundedChan
+  , writeBoundedChanUntil
   , writeBoundedChanIO
   , readBoundedChan
   , readBoundedChanIO
@@ -109,8 +110,9 @@ import Control.Concurrent.STM
   , writeTBQueue
   , writeTVar
   )
-import Control.Exception (Exception, SomeException, bracket, finally, mask, try)
+import Control.Exception (Exception, SomeException, bracket, mask, try)
 import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
 import Numeric.Natural (Natural)
 
 import AFSM.Para
@@ -189,6 +191,23 @@ tryWriteBoundedChan ch a = do
         else do
           writeTBQueue (bcQueue ch) a
           pure True
+
+-- | Write an item to a 'BoundedChan', blocking via STM 'retry' while full
+-- unless @abort@ becomes 'True' or the channel is closed.
+--
+-- Both @abort@ and 'isClosedBoundedChan' are checked in the same 'STM'
+-- transaction before calling 'writeTBQueue', so either aborting or closing
+-- wakes a blocked writer immediately and returns 'False' without throwing
+-- 'BoundedChanClosed'. Returns 'True' if the item was enqueued.
+writeBoundedChanUntil :: STM Bool -> BoundedChan a -> a -> STM Bool
+writeBoundedChanUntil abort ch a = do
+  shouldStop <- abort
+  closed <- isClosedBoundedChan ch
+  if shouldStop || closed
+    then pure False
+    else do
+      writeTBQueue (bcQueue ch) a
+      pure True
 
 -- | 'IO' convenience wrapper around 'writeBoundedChan'.
 writeBoundedChanIO :: BoundedChan a -> a -> IO ()
@@ -399,15 +418,23 @@ cancelStage h = do
 spawnStageInternal
   :: s
   -> (TVar Bool -> (s -> IO ()) -> IO s)
+  -> IO ()
   -> IO (StageHandle s)
-spawnStageInternal !s0 runBody = do
+spawnStageInternal !s0 runBody cleanup = do
   stateVar <- newTVarIO s0
   stopVar  <- newTVarIO False
   doneVar  <- newEmptyMVar
   let publish !s' = atomically (writeTVar stateVar s')
+      tryAny :: IO a -> IO (Either SomeException a)
+      tryAny = try
   tid <- mask $ \restore -> forkIO $ do
-    outcome <- try (restore (runBody stopVar publish))
-    putMVar doneVar outcome
+    outcome <- tryAny (restore (runBody stopVar publish))
+    cleanupRes <- tryAny cleanup
+    let finalOutcome = case (outcome, cleanupRes) of
+          (Left e,  _)       -> Left e
+          (Right _, Left ce) -> Left ce
+          (Right s, Right _) -> Right s
+    putMVar doneVar finalOutcome
   pure (StageHandle tid stateVar stopVar doneVar)
 
 -- | Spawn a concurrent worker driving a @'PSM' 'IO' s a b@ from a
@@ -416,14 +443,17 @@ spawnStageInternal !s0 runBody = do
 -- * When @inChan@ is closed via 'closeBoundedChan', the worker drains all
 --   remaining buffered inputs in FIFO order and exits cleanly with @Right s@.
 -- * When 'stopStage' is called, the worker halts before pulling further items
---   and exits cleanly with its latest state @Right s@.
+--   and exits cleanly with its latest state @Right s@. An arbitrary blocking
+--   user @sink@ is not interrupted by 'stopStage'; use 'cancelStage' for
+--   arbitrary blocking sinks, or 'connectBoundedStages' /
+--   'writeBoundedChanUntil' for cooperative backpressured shutdown.
 spawnBoundedStage
   :: PSM IO s a b
   -> BoundedChan a
   -> (b -> IO ())
   -> IO (StageHandle s)
 spawnBoundedStage (PSM s0 step) inChan sink =
-  spawnStageInternal s0 $ \stopVar publish ->
+  spawnStageInternal s0 (\stopVar publish ->
     let loop !s = do
           mInput <- atomically $ do
             stopped <- readTVar stopVar
@@ -437,7 +467,7 @@ spawnBoundedStage (PSM s0 step) inChan sink =
               publish s'
               sink b
               loop s'
-    in loop s0
+    in loop s0) (pure ())
 
 -- | Exception-safe scoped execution of 'spawnBoundedStage', guaranteeing worker
 -- cleanup when leaving @body@.
@@ -454,13 +484,17 @@ withBoundedStage psm inChan sink =
 
 -- | Spawn a concurrent worker driving a @'PSM' 'IO' s acc b@ from an
 -- 'AccumChan' burst-folding buffer.
+--
+-- 'stopStage' halts cooperatively between pulls and does not interrupt an
+-- arbitrary blocking user @sink@; use 'cancelStage' for arbitrary blocking
+-- sinks, or 'writeBoundedChanUntil' for cooperative backpressured shutdown.
 spawnAccumStage
   :: PSM IO s acc b
   -> AccumChan acc a
   -> (b -> IO ())
   -> IO (StageHandle s)
 spawnAccumStage (PSM s0 step) inAccum sink =
-  spawnStageInternal s0 $ \stopVar publish ->
+  spawnStageInternal s0 (\stopVar publish ->
     let loop !s = do
           mAcc <- atomically $ do
             stopped <- readTVar stopVar
@@ -474,14 +508,21 @@ spawnAccumStage (PSM s0 step) inAccum sink =
               publish s'
               sink b
               loop s'
-    in loop s0
+    in loop s0) (pure ())
 
 -- | Connect two concurrent 'PSM' stages with a bounded intermediate channel of
 -- capacity @midCapacity@.
 --
 -- Closing @inChan@ cascades EOF deterministically: Stage 1 drains @inChan@ and
 -- closes the intermediate channel, after which Stage 2 drains the intermediate
--- channel into @outChan@ and closes @outChan@.
+-- channel into @outChan@ and closes both channels.
+--
+-- Shutdown also propagates cooperatively in reverse without deadlocking on full
+-- queues: if Stage 2 stops, crashes, is cancelled, or observes @outChan@
+-- closed, it atomically closes both the intermediate channel and @outChan@ so
+-- Stage 1 wakes from either reading @inChan@ or writing to the intermediate
+-- channel. Writes in both stages use 'writeBoundedChanUntil' so 'stopStage'
+-- interrupts backpressured writers cleanly.
 connectBoundedStages
   :: Natural
   -> PSM IO s0 a b
@@ -491,36 +532,42 @@ connectBoundedStages
   -> IO (StageHandle s0, StageHandle s1)
 connectBoundedStages midCap (PSM s0Init step0) (PSM s1Init step1) inChan outChan = do
   midChan <- newBoundedChan midCap
-  h0 <- spawnStageInternal s0Init $ \stopVar publish0 ->
-    (let loop0 !s0 = do
-           mIn <- atomically $ do
-             stopped <- readTVar stopVar
-             if stopped
-               then pure Nothing
-               else readBoundedChan inChan
-           case mIn of
-             Nothing -> pure s0
-             Just a  -> do
-               (s0', b) <- step0 s0 a
-               publish0 s0'
-               writeBoundedChanIO midChan b
-               loop0 s0'
-     in loop0 s0Init) `finally` closeBoundedChanIO midChan
-  h1 <- spawnStageInternal s1Init $ \stopVar publish1 ->
-    (let loop1 !s1 = do
-           mMid <- atomically $ do
-             stopped <- readTVar stopVar
-             if stopped
-               then pure Nothing
-               else readBoundedChan midChan
-           case mMid of
-             Nothing -> pure s1
-             Just b  -> do
-               (s1', c) <- step1 s1 b
-               publish1 s1'
-               writeBoundedChanIO outChan c
-               loop1 s1'
-     in loop1 s1Init) `finally` closeBoundedChanIO outChan
+  h0 <- spawnStageInternal s0Init (\stopVar publish0 ->
+    let loop0 !s0 = do
+          mIn <- atomically $ do
+            stopped <- readTVar stopVar
+            midClosed <- isClosedBoundedChan midChan
+            if stopped || midClosed
+              then pure Nothing
+              else readBoundedChan inChan
+          case mIn of
+            Nothing -> pure s0
+            Just a  -> do
+              (s0', b) <- step0 s0 a
+              publish0 s0'
+              wrote <- atomically (writeBoundedChanUntil (readTVar stopVar) midChan b)
+              if wrote
+                then loop0 s0'
+                else pure s0'
+    in loop0 s0Init) (closeBoundedChanIO midChan)
+  h1 <- spawnStageInternal s1Init (\stopVar publish1 ->
+    let loop1 !s1 = do
+          mMid <- atomically $ do
+            stopped <- readTVar stopVar
+            outClosed <- isClosedBoundedChan outChan
+            if stopped || outClosed
+              then pure Nothing
+              else readBoundedChan midChan
+          case mMid of
+            Nothing -> pure s1
+            Just b  -> do
+              (s1', c) <- step1 s1 b
+              publish1 s1'
+              wrote <- atomically (writeBoundedChanUntil (readTVar stopVar) outChan c)
+              if wrote
+                then loop1 s1'
+                else pure s1'
+    in loop1 s1Init) (atomically (closeBoundedChan midChan >> closeBoundedChan outChan))
   pure (h0, h1)
 
 waitIntervalOrStop :: TVar Bool -> Int -> IO Bool
@@ -541,8 +588,16 @@ waitIntervalOrStop stopVar micros
       readTVarIO stopVar
 
 -- | Run a consumer @'PSM' 'IO' s a b@ at a fixed microsecond sampling period,
--- reading the latest value from a 'LatestVar' on each tick and waking
--- immediately upon 'stopStage'.
+-- reading the latest value from a 'LatestVar' on each tick.
+--
+-- * @intervalMicros@ is silently clamped to at least @100@ microseconds (and at
+--   most @maxBound \`div\` 1000@ microseconds to prevent nanosecond overflow).
+-- * Uses monotonic fixed-rate scheduling via 'getMonotonicTimeNSec'; if a step
+--   and @sink@ fall behind schedule, the next deadline resets to @now@ rather
+--   than firing a burst of catch-up ticks.
+-- * Immediate wakeup on 'stopStage' requires GHC's threaded RTS (@-threaded@,
+--   i.e. 'rtsSupportsBoundThreads' is 'True'); on the non-threaded RTS it falls
+--   back to 'threadDelay' and checks stop status after the current sleep.
 spawnPeriodicSampler
   :: Int
   -> PSM IO s a b
@@ -550,9 +605,10 @@ spawnPeriodicSampler
   -> (b -> IO ())
   -> IO (StageHandle s)
 spawnPeriodicSampler intervalMicros (PSM s0 step) latestVar sink =
-  let !period = max 100 intervalMicros
-  in spawnStageInternal s0 $ \stopVar publish ->
-       let loop !s = do
+  let !periodMicros = min (maxBound `div` 1000) (max 100 intervalMicros)
+      !periodNs     = fromIntegral periodMicros * (1000 :: Word64)
+  in spawnStageInternal s0 (\stopVar publish ->
+       let loop !s !nextDeadlineNs = do
              stopped0 <- readTVarIO stopVar
              if stopped0
                then pure s
@@ -561,8 +617,21 @@ spawnPeriodicSampler intervalMicros (PSM s0 step) latestVar sink =
                  (s', b) <- step s a
                  publish s'
                  sink b
-                 stopped1 <- waitIntervalOrStop stopVar period
-                 if stopped1
-                   then pure s'
-                   else loop s'
-       in loop s0
+                 nowNs <- getMonotonicTimeNSec
+                 let !targetNs = nextDeadlineNs + periodNs
+                 if nowNs >= targetNs
+                   then do
+                     stopped1 <- readTVarIO stopVar
+                     if stopped1
+                       then pure s'
+                       else loop s' nowNs
+                   else do
+                     let !rawWaitMicros = (targetNs - nowNs + 999) `div` 1000
+                         !waitMicros    = max 1 (fromIntegral (min (fromIntegral (maxBound :: Int)) rawWaitMicros))
+                     stopped1 <- waitIntervalOrStop stopVar waitMicros
+                     if stopped1
+                       then pure s'
+                       else loop s' targetNs
+       in do
+         startNs <- getMonotonicTimeNSec
+         loop s0 startNs) (pure ())

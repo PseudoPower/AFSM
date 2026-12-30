@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE ExistentialQuantification #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
 
@@ -10,19 +11,21 @@
 --
 -- Maintainer  :  hanzh.xu@gmail.com
 -- Stability   :  experimental
--- Portability :  non-portable (GADTs, KindSignatures)
+-- Portability :  non-portable (ExistentialQuantification, GADTs, KindSignatures)
 --
--- Typed circuit reification, structural analysis, compilation, and diagram
--- rendering (Mermaid, Graphviz DOT, and ASCII), fulfilling AFSM's 2016
--- @Control.AFSM.Draft.SMP@ and @Pretty@ roadmap.
+-- Typed circuit reification, structural analysis, compilation, schema-hashed
+-- named checkpointing, and diagram rendering (Mermaid, Graphviz DOT, and
+-- ASCII), fulfilling AFSM's 2016 @Control.AFSM.Draft.SMP@ and @Pretty@
+-- roadmap.
 --
 -- 'CircuitF' is parameterized over an underlying component representation @f@:
 --
 -- * @'Circuit' m = 'CircuitF' ('SomePSM' m)@ compiles to fast existential
 --   'SomePSM' machines.
 -- * @'SnapCircuit' m = 'CircuitF' ('SnapPSM' m)@ lets a __single__ @proc@
---   definition both render to Mermaid/DOT/ASCII topology diagrams __and__
---   compile directly to a whole-network JSON-snapshottable 'SnapPSM'.
+--   definition render to Mermaid/DOT/ASCII topology diagrams, compile to a
+--   whole-network JSON-snapshottable 'SnapPSM', or compile to a
+--   schema-hashed, component-keyed 'NamedSnapPSM' resilient to pure refactors.
 -----------------------------------------------------------------------------
 
 module AFSM.Circuit
@@ -48,6 +51,32 @@ module AFSM.Circuit
   , CircuitStats(..)
   , circuitStats
   , componentNames
+  , componentKeys
+  , circuitSchemaHash
+
+    -- * Versioned, Schema-Hashed Named Checkpoints
+  , CircuitSnapshot(..)
+  , circuitSnapshotVersion
+  , snapshotSnapCircuit
+  , checkpointSnapCircuitJSON
+  , restoreSnapCircuitFrom
+  , restoreSnapCircuitJSON
+
+    -- * Runtime Named & Schema-Hashed Compiled Machine
+  , NamedSnapPSM
+  , compileNamedSnapCircuit
+  , namedSchemaHash
+  , namedComponentKeys
+  , stepNamedSnapPSM
+  , execNamedSnapPSM
+  , evalNamedSnapPSM
+  , stepPureNamedSnapPSM
+  , execPureNamedSnapPSM
+  , evalPureNamedSnapPSM
+  , checkpointNamedSnapshot
+  , checkpointNamedJSON
+  , restoreNamedSnapshot
+  , restoreNamedJSON
 
     -- * Topology Rendering
   , renderMermaid
@@ -58,9 +87,22 @@ module AFSM.Circuit
 import Control.Arrow (Arrow(..), ArrowChoice(..), ArrowLoop(..))
 import Control.Category (Category(..))
 import Control.Monad.Fix (MonadFix)
-import Control.Monad.Trans.State.Strict (State, execState, get, modify')
-import Data.Aeson (FromJSON, ToJSON)
+import Control.Monad.Trans.State.Strict (State, StateT(..), evalState, evalStateT, execState, get, modify', put)
+import Data.Aeson (FromJSON(..), ToJSON(..), Value, (.:), (.=))
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
+import Data.Bits (shiftR, xor)
+import qualified Data.ByteString.Lazy as BL
+import Data.Char (ord)
+import Data.Functor.Identity (Identity(..))
 import Data.Kind (Type)
+import qualified Data.List as List
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
+import Data.Word (Word32, Word64, Word8)
+import Numeric (showHex)
 import Prelude hiding (id, (.))
 
 import AFSM.Para
@@ -260,6 +302,495 @@ componentNames = flip go []
     go (CChoice c1 c2) acc  = go c1 (go c2 acc)
     go (CFanin c1 c2) acc   = go c1 (go c2 acc)
     go (CLoop _ body) acc   = go body acc
+
+--------------------------------------------------------------------------------
+-- Collision-Free Keys, Canonical Schema Hashing & Named Checkpoints
+--------------------------------------------------------------------------------
+
+-- | Current format version for 'CircuitSnapshot'.
+circuitSnapshotVersion :: Int
+circuitSnapshotVersion = 1
+
+-- | Versioned, schema-hashed, component-keyed snapshot of a 'SnapCircuit' or
+-- 'NamedSnapPSM'.
+--
+-- Encodes to a JSON object with explicit fields @"version"@, @"schemaHash"@,
+-- and @"components"@.
+data CircuitSnapshot = CircuitSnapshot
+  { csVersion    :: !Int
+  , csSchemaHash :: !String
+  , csEntries    :: !(Map String Value)
+  } deriving (Eq, Show)
+
+instance ToJSON CircuitSnapshot where
+  toJSON snap = Aeson.object
+    [ Key.fromString "version"    .= csVersion snap
+    , Key.fromString "schemaHash" .= csSchemaHash snap
+    , Key.fromString "components" .= csEntries snap
+    ]
+
+instance FromJSON CircuitSnapshot where
+  parseJSON = Aeson.withObject "CircuitSnapshot" $ \obj -> do
+    ver     <- obj .: Key.fromString "version"
+    hash    <- obj .: Key.fromString "schemaHash"
+    entries <- obj .: Key.fromString "components"
+    pure CircuitSnapshot
+      { csVersion    = ver
+      , csSchemaHash = hash
+      , csEntries    = entries
+      }
+
+data KeyAlloc = KeyAlloc
+  { kaCounts :: !(Map String Int)
+  , kaUsed   :: !(Set String)
+  , kaNext   :: !(Map String Int)
+  }
+
+initKeyAlloc :: CircuitF f a b -> KeyAlloc
+initKeyAlloc circuit =
+  let names  = componentNames circuit
+      counts = List.foldl' (\m n -> Map.insertWith (+) n (1 :: Int) m) Map.empty names
+  in KeyAlloc
+       { kaCounts = counts
+       , kaUsed   = Set.fromList names
+       , kaNext   = Map.empty
+       }
+
+allocKeyWith :: Monad m => String -> StateT KeyAlloc m String
+allocKeyWith name = do
+  ka <- get
+  let count = Map.findWithDefault 0 name (kaCounts ka)
+  if count <= 1
+    then pure name
+    else do
+      let start               = Map.findWithDefault 1 name (kaNext ka)
+          (chosen, nextStart) = pickFree (kaUsed ka) start
+      put ka
+        { kaUsed = Set.insert chosen (kaUsed ka)
+        , kaNext = Map.insert name nextStart (kaNext ka)
+        }
+      pure chosen
+  where
+    pickFree used !k =
+      let candidate = name ++ "#" ++ show k
+      in if Set.member candidate used
+           then pickFree used (k + 1)
+           else (candidate, k + 1)
+
+-- | Assign globally unique, collision-free keys to every 'CPrim' node in
+-- left-to-right structural order (matching 'componentNames').
+--
+-- Raw names occurring exactly once keep their literal name. Duplicate raw
+-- names are disambiguated with @\"#1\"@, @\"#2\"@, ... while skipping any
+-- candidate that collides with another component's literal name or a
+-- previously assigned key.
+componentKeys :: CircuitF f a b -> [String]
+componentKeys circuit =
+  evalState (traverse allocKeyWith (componentNames circuit)) (initKeyAlloc circuit)
+
+data SchemaNode
+  = SEmpty
+  | SPrim !String
+  | SSeq ![SchemaNode]
+  | SFirst !SchemaNode
+  | SSecond !SchemaNode
+  | SPar !SchemaNode !SchemaNode
+  | SFanout !SchemaNode !SchemaNode
+  | SLeft !SchemaNode
+  | SRight !SchemaNode
+  | SChoice !SchemaNode !SchemaNode
+  | SFanin !SchemaNode !SchemaNode
+  | SLoop !String !SchemaNode
+  deriving (Eq, Show)
+
+seqSchemaNodes :: SchemaNode -> SchemaNode -> SchemaNode
+seqSchemaNodes SEmpty s2 = s2
+seqSchemaNodes s1 SEmpty = s1
+seqSchemaNodes s1 s2 =
+  case flatten s1 ++ flatten s2 of
+    []  -> SEmpty
+    [x] -> x
+    xs  -> SSeq xs
+  where
+    flatten (SSeq ys) = ys
+    flatten y         = [y]
+
+firstSchemaNode :: SchemaNode -> SchemaNode
+firstSchemaNode SEmpty = SEmpty
+firstSchemaNode s      = SFirst s
+
+secondSchemaNode :: SchemaNode -> SchemaNode
+secondSchemaNode SEmpty = SEmpty
+secondSchemaNode s      = SSecond s
+
+parSchemaNodes :: SchemaNode -> SchemaNode -> SchemaNode
+parSchemaNodes SEmpty SEmpty = SEmpty
+parSchemaNodes s1 s2         = SPar s1 s2
+
+fanoutSchemaNodes :: SchemaNode -> SchemaNode -> SchemaNode
+fanoutSchemaNodes SEmpty SEmpty = SEmpty
+fanoutSchemaNodes s1 s2         = SFanout s1 s2
+
+buildSchema :: CircuitF f x y -> State KeyAlloc SchemaNode
+buildSchema CId               = pure SEmpty
+buildSchema (CArr _ _)        = pure SEmpty
+buildSchema (CPrim rawName _) = SPrim <$> allocKeyWith rawName
+buildSchema (CSeq c1 c2)      = seqSchemaNodes <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CFirst c)        = firstSchemaNode <$> buildSchema c
+buildSchema (CSecond c)       = secondSchemaNode <$> buildSchema c
+buildSchema (CPar c1 c2)      = parSchemaNodes <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CFanout c1 c2)   = fanoutSchemaNodes <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CLeft c)         = SLeft <$> buildSchema c
+buildSchema (CRight c)        = SRight <$> buildSchema c
+buildSchema (CChoice c1 c2)   = SChoice <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CFanin c1 c2)    = SFanin <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CLoop name body) = SLoop name <$> buildSchema body
+
+fnvOffsetBasis64 :: Word64
+fnvOffsetBasis64 = 0xcbf29ce484222325
+
+fnvPrime64 :: Word64
+fnvPrime64 = 0x100000001b3
+
+fnvByte :: Word64 -> Word8 -> Word64
+fnvByte !h !b = (h `xor` fromIntegral b) * fnvPrime64
+
+fnvWord32 :: Word64 -> Word32 -> Word64
+fnvWord32 !h !w =
+  let !h1 = fnvByte h  (fromIntegral w)
+      !h2 = fnvByte h1 (fromIntegral (w `shiftR` 8))
+      !h3 = fnvByte h2 (fromIntegral (w `shiftR` 16))
+  in fnvByte h3 (fromIntegral (w `shiftR` 24))
+
+fnvString :: Word64 -> String -> Word64
+fnvString !h0 s =
+  let !len = fromIntegral (length s) :: Word32
+      !h1  = fnvWord32 h0 len
+  in List.foldl' (\h c -> fnvWord32 h (fromIntegral (ord c))) h1 s
+
+hashSchemaNode :: Word64 -> SchemaNode -> Word64
+hashSchemaNode !h SEmpty = fnvByte h 0x00
+hashSchemaNode !h (SPrim key) = fnvString (fnvByte h 0x01) key
+hashSchemaNode !h (SSeq xs) =
+  List.foldl' hashSchemaNode (fnvWord32 (fnvByte h 0x02) (fromIntegral (length xs))) xs
+hashSchemaNode !h (SFirst s) = hashSchemaNode (fnvByte h 0x03) s
+hashSchemaNode !h (SSecond s) = hashSchemaNode (fnvByte h 0x04) s
+hashSchemaNode !h (SPar s1 s2) =
+  hashSchemaNode (hashSchemaNode (fnvByte h 0x05) s1) s2
+hashSchemaNode !h (SFanout s1 s2) =
+  hashSchemaNode (hashSchemaNode (fnvByte h 0x06) s1) s2
+hashSchemaNode !h (SLeft s) = hashSchemaNode (fnvByte h 0x07) s
+hashSchemaNode !h (SRight s) = hashSchemaNode (fnvByte h 0x08) s
+hashSchemaNode !h (SChoice s1 s2) =
+  hashSchemaNode (hashSchemaNode (fnvByte h 0x09) s1) s2
+hashSchemaNode !h (SFanin s1 s2) =
+  hashSchemaNode (hashSchemaNode (fnvByte h 0x0A) s1) s2
+hashSchemaNode !h (SLoop name s) =
+  hashSchemaNode (fnvString (fnvByte h 0x0B) name) s
+
+formatHex64 :: Word64 -> String
+formatHex64 w =
+  let hex = showHex w ""
+  in replicate (16 - length hex) '0' ++ hex
+
+-- | Compute a deterministic 16-character lowercase hex FNV-1a 64-bit hash of
+-- a circuit's canonical stateful topology.
+--
+-- Pure wrappers ('CId', 'CArr'), empty @first@/@second@, and associative
+-- 'CSeq' groupings are normalized away so pure refactors (such as
+-- @m >>> arr f@ vs @fmap f m@) yield identical schema hashes, while stateful
+-- combinator slots, branch structure, loop names, and disambiguated component
+-- keys remain hash-significant.
+circuitSchemaHash :: CircuitF f a b -> String
+circuitSchemaHash circuit =
+  let schema = evalState (buildSchema circuit) (initKeyAlloc circuit)
+      seed   = fnvString fnvOffsetBasis64 "AFSM-CIRCUIT-SCHEMA-1"
+  in formatHex64 (hashSchemaNode seed schema)
+
+collectSnapValues :: SnapCircuit m a b -> [Value]
+collectSnapValues = flip go []
+  where
+    go :: SnapCircuit m x y -> [Value] -> [Value]
+    go CId acc              = acc
+    go (CArr _ _) acc       = acc
+    go (CPrim _ prim) acc   = checkpointValue prim : acc
+    go (CSeq c1 c2) acc     = go c1 (go c2 acc)
+    go (CFirst c) acc       = go c acc
+    go (CSecond c) acc      = go c acc
+    go (CPar c1 c2) acc     = go c1 (go c2 acc)
+    go (CFanout c1 c2) acc  = go c1 (go c2 acc)
+    go (CLeft c) acc        = go c acc
+    go (CRight c) acc       = go c acc
+    go (CChoice c1 c2) acc  = go c1 (go c2 acc)
+    go (CFanin c1 c2) acc   = go c1 (go c2 acc)
+    go (CLoop _ body) acc   = go body acc
+
+validateSnapshot :: String -> [String] -> CircuitSnapshot -> Either String (Map String Value)
+validateSnapshot expectedHash expectedKeys snap
+  | csVersion snap /= circuitSnapshotVersion =
+      Left $ "CircuitSnapshot version mismatch: expected "
+        ++ show circuitSnapshotVersion
+        ++ ", got "
+        ++ show (csVersion snap)
+  | csSchemaHash snap /= expectedHash =
+      Left $ "CircuitSnapshot schema hash mismatch: expected "
+        ++ expectedHash
+        ++ ", got "
+        ++ csSchemaHash snap
+  | not (Set.null missing) || not (Set.null extra) =
+      Left $ "CircuitSnapshot component key mismatch:"
+        ++ (if Set.null missing then "" else " missing keys " ++ show (Set.toAscList missing))
+        ++ (if Set.null extra   then "" else " unexpected keys " ++ show (Set.toAscList extra))
+  | otherwise = Right actualEntries
+  where
+    expectedSet   = Set.fromList expectedKeys
+    actualEntries = csEntries snap
+    actualSet     = Map.keysSet actualEntries
+    missing       = Set.difference expectedSet actualSet
+    extra         = Set.difference actualSet expectedSet
+
+-- | Snapshot all 'CPrim' states in a 'SnapCircuit' into a versioned,
+-- schema-hashed, component-keyed 'CircuitSnapshot' (omitting stateless 'CId'
+-- and 'CArr' nodes).
+snapshotSnapCircuit :: SnapCircuit m a b -> CircuitSnapshot
+snapshotSnapCircuit circuit =
+  let keys   = componentKeys circuit
+      values = collectSnapValues circuit
+  in CircuitSnapshot
+       { csVersion    = circuitSnapshotVersion
+       , csSchemaHash = circuitSchemaHash circuit
+       , csEntries    = Map.fromList (zip keys values)
+       }
+
+-- | Encode a 'SnapCircuit' snapshot as lazy JSON bytes.
+checkpointSnapCircuitJSON :: SnapCircuit m a b -> BL.ByteString
+checkpointSnapCircuitJSON = Aeson.encode . snapshotSnapCircuit
+
+-- | Strictly validate a 'CircuitSnapshot' and restore its component states into
+-- a matching 'SnapCircuit' AST, preserving original raw node names.
+restoreSnapCircuitFrom :: CircuitSnapshot -> SnapCircuit m a b -> Either String (SnapCircuit m a b)
+restoreSnapCircuitFrom snap circuit = do
+  let expectedHash = circuitSchemaHash circuit
+      expectedKeys = componentKeys circuit
+  entries <- validateSnapshot expectedHash expectedKeys snap
+  evalStateT (go entries circuit) (initKeyAlloc circuit)
+  where
+    go :: Map String Value -> SnapCircuit n x y -> StateT KeyAlloc (Either String) (SnapCircuit n x y)
+    go _ CId = pure CId
+    go _ (CArr lbl fn) = pure (CArr lbl fn)
+    go entries (CPrim rawName prim) = do
+      key <- allocKeyWith rawName
+      case Map.lookup key entries of
+        Nothing  -> StateT $ \_ -> Left ("Missing snapshot entry for component '" ++ key ++ "'")
+        Just val -> case restoreValue val prim of
+          Left err    -> StateT $ \_ -> Left ("Component '" ++ key ++ "': " ++ err)
+          Right prim' -> pure (CPrim rawName prim')
+    go entries (CSeq c1 c2)      = CSeq <$> go entries c1 <*> go entries c2
+    go entries (CFirst c)        = CFirst <$> go entries c
+    go entries (CSecond c)       = CSecond <$> go entries c
+    go entries (CPar c1 c2)      = CPar <$> go entries c1 <*> go entries c2
+    go entries (CFanout c1 c2)   = CFanout <$> go entries c1 <*> go entries c2
+    go entries (CLeft c)         = CLeft <$> go entries c
+    go entries (CRight c)        = CRight <$> go entries c
+    go entries (CChoice c1 c2)   = CChoice <$> go entries c1 <*> go entries c2
+    go entries (CFanin c1 c2)    = CFanin <$> go entries c1 <*> go entries c2
+    go entries (CLoop name body) = CLoop name <$> go entries body
+
+-- | Decode JSON bytes and strictly restore them into a 'SnapCircuit'.
+restoreSnapCircuitJSON :: BL.ByteString -> SnapCircuit m a b -> Either String (SnapCircuit m a b)
+restoreSnapCircuitJSON bs circuit =
+  Aeson.eitherDecode bs >>= (`restoreSnapCircuitFrom` circuit)
+
+--------------------------------------------------------------------------------
+-- Runtime Named & Schema-Hashed Compiled Machine
+--------------------------------------------------------------------------------
+
+-- | Compiled executable machine paired with its canonical schema hash,
+-- disambiguated component keys, and checkpoint encoder/decoder closures.
+--
+-- Stepping only invokes 'nsMachine'; encoding and decoding closures run solely
+-- on checkpoint and restore, adding zero per-tick overhead.
+data NamedSnapPSM m a b = forall s. NamedSnapPSM
+  { nsSchemaHash :: !String
+  , nsKeys       :: ![String]
+  , nsEncode     :: s -> Map String Value
+  , nsDecode     :: Map String Value -> Either String s
+  , nsMachine    :: !(PSM m s a b)
+  }
+
+strictPair' :: a -> b -> (a, b)
+strictPair' !a !b = (a, b)
+{-# INLINE strictPair' #-}
+
+statelessNamed :: PSM m () x y -> NamedSnapPSM m x y
+statelessNamed psm = NamedSnapPSM
+  { nsSchemaHash = ""
+  , nsKeys       = []
+  , nsEncode     = const Map.empty
+  , nsDecode     = const (Right ())
+  , nsMachine    = psm
+  }
+
+pairNamed
+  :: (s1 -> Map String Value)
+  -> (Map String Value -> Either String s1)
+  -> (s2 -> Map String Value)
+  -> (Map String Value -> Either String s2)
+  -> PSM m (s1, s2) x y
+  -> NamedSnapPSM m x y
+pairNamed e1 d1 e2 d2 psm = NamedSnapPSM
+  { nsSchemaHash = ""
+  , nsKeys       = []
+  , nsEncode     = \(s1, s2) -> Map.union (e1 s1) (e2 s2)
+  , nsDecode     = \entries -> do
+      s1 <- d1 entries
+      s2 <- d2 entries
+      Right (strictPair' s1 s2)
+  , nsMachine    = psm
+  }
+
+-- | Compile a 'SnapCircuit' into a fast, runtime-steppable 'NamedSnapPSM'
+-- carrying its canonical schema hash and collision-free component keys.
+compileNamedSnapCircuit :: MonadFix m => SnapCircuit m a b -> NamedSnapPSM m a b
+compileNamedSnapCircuit circuit =
+  let expectedHash = circuitSchemaHash circuit
+      expectedKeys = componentKeys circuit
+  in case evalState (compileNode circuit) (initKeyAlloc circuit) of
+       NamedSnapPSM _ _ enc dec psm ->
+         NamedSnapPSM expectedHash expectedKeys enc dec psm
+  where
+    compileNode :: MonadFix n => SnapCircuit n x y -> State KeyAlloc (NamedSnapPSM n x y)
+    compileNode CId = pure (statelessNamed idPSM)
+    compileNode (CArr _ fn) = pure (statelessNamed (arrPSM fn))
+    compileNode (CPrim rawName (SnapPSM psm)) = do
+      key <- allocKeyWith rawName
+      pure NamedSnapPSM
+        { nsSchemaHash = ""
+        , nsKeys       = [key]
+        , nsEncode     = \s -> Map.singleton key (Aeson.toJSON s)
+        , nsDecode     = \entries ->
+            case Map.lookup key entries of
+              Nothing  -> Left ("Missing snapshot entry for component '" ++ key ++ "'")
+              Just val -> case Aeson.fromJSON val of
+                Aeson.Error err -> Left ("Component '" ++ key ++ "': " ++ err)
+                Aeson.Success s -> Right s
+        , nsMachine    = psm
+        }
+    compileNode (CSeq c1 c2) = do
+      n1 <- compileNode c1
+      n2 <- compileNode c2
+      pure $ case (n1, n2) of
+        (NamedSnapPSM _ _ e1 d1 m1, NamedSnapPSM _ _ e2 d2 m2) ->
+          pairNamed e1 d1 e2 d2 (m1 >>>> m2)
+    compileNode (CFirst c) = do
+      n <- compileNode c
+      pure $ case n of
+        NamedSnapPSM _ _ e d m -> NamedSnapPSM "" [] e d (firstPSM m)
+    compileNode (CSecond c) = do
+      n <- compileNode c
+      pure $ case n of
+        NamedSnapPSM _ _ e d m -> NamedSnapPSM "" [] e d (secondPSM m)
+    compileNode (CPar c1 c2) = do
+      n1 <- compileNode c1
+      n2 <- compileNode c2
+      pure $ case (n1, n2) of
+        (NamedSnapPSM _ _ e1 d1 m1, NamedSnapPSM _ _ e2 d2 m2) ->
+          pairNamed e1 d1 e2 d2 (productPSM m1 m2)
+    compileNode (CFanout c1 c2) = do
+      n1 <- compileNode c1
+      n2 <- compileNode c2
+      pure $ case (n1, n2) of
+        (NamedSnapPSM _ _ e1 d1 m1, NamedSnapPSM _ _ e2 d2 m2) ->
+          pairNamed e1 d1 e2 d2 (fanoutPSM m1 m2)
+    compileNode (CLeft c) = do
+      n <- compileNode c
+      pure $ case n of
+        NamedSnapPSM _ _ e d m -> NamedSnapPSM "" [] e d (leftPSM m)
+    compileNode (CRight c) = do
+      n <- compileNode c
+      pure $ case n of
+        NamedSnapPSM _ _ e d m -> NamedSnapPSM "" [] e d (rightPSM m)
+    compileNode (CChoice c1 c2) = do
+      n1 <- compileNode c1
+      n2 <- compileNode c2
+      pure $ case (n1, n2) of
+        (NamedSnapPSM _ _ e1 d1 m1, NamedSnapPSM _ _ e2 d2 m2) ->
+          pairNamed e1 d1 e2 d2 (sumPSM m1 m2)
+    compileNode (CFanin c1 c2) = do
+      n1 <- compileNode c1
+      n2 <- compileNode c2
+      pure $ case (n1, n2) of
+        (NamedSnapPSM _ _ e1 d1 m1, NamedSnapPSM _ _ e2 d2 m2) ->
+          pairNamed e1 d1 e2 d2 (faninPSM m1 m2)
+    compileNode (CLoop _ body) = do
+      n <- compileNode body
+      pure $ case n of
+        NamedSnapPSM _ _ e d m -> NamedSnapPSM "" [] e d (loopPSM m)
+
+-- | Return the canonical stateful schema hash of a compiled 'NamedSnapPSM'.
+namedSchemaHash :: NamedSnapPSM m a b -> String
+namedSchemaHash (NamedSnapPSM hash _ _ _ _) = hash
+
+-- | Return the disambiguated unique component keys of a compiled 'NamedSnapPSM'.
+namedComponentKeys :: NamedSnapPSM m a b -> [String]
+namedComponentKeys (NamedSnapPSM _ keys _ _ _) = keys
+
+-- | Step a 'NamedSnapPSM' on a single input.
+stepNamedSnapPSM :: Monad m => NamedSnapPSM m a b -> a -> m (NamedSnapPSM m a b, b)
+stepNamedSnapPSM (NamedSnapPSM hash keys enc dec psm) a = do
+  (psm', b) <- stepPSM psm a
+  pure (NamedSnapPSM hash keys enc dec psm', b)
+{-# INLINE stepNamedSnapPSM #-}
+
+-- | Execute a 'NamedSnapPSM' across a list of inputs.
+execNamedSnapPSM :: Monad m => NamedSnapPSM m a b -> [a] -> m (NamedSnapPSM m a b, [b])
+execNamedSnapPSM (NamedSnapPSM hash keys enc dec psm) xs = do
+  (psm', ys) <- execPSM psm xs
+  pure (NamedSnapPSM hash keys enc dec psm', ys)
+
+-- | Execute a 'NamedSnapPSM' across a list of inputs and return only the outputs.
+evalNamedSnapPSM :: Monad m => NamedSnapPSM m a b -> [a] -> m [b]
+evalNamedSnapPSM (NamedSnapPSM _ _ _ _ psm) = evalPSM psm
+
+-- | Pure specialization of 'stepNamedSnapPSM' for 'Identity'.
+stepPureNamedSnapPSM :: NamedSnapPSM Identity a b -> a -> (NamedSnapPSM Identity a b, b)
+stepPureNamedSnapPSM ns a = runIdentity (stepNamedSnapPSM ns a)
+{-# INLINE stepPureNamedSnapPSM #-}
+
+-- | Pure specialization of 'execNamedSnapPSM' for 'Identity'.
+execPureNamedSnapPSM :: NamedSnapPSM Identity a b -> [a] -> (NamedSnapPSM Identity a b, [b])
+execPureNamedSnapPSM ns xs = runIdentity (execNamedSnapPSM ns xs)
+
+-- | Pure specialization of 'evalNamedSnapPSM' for 'Identity'.
+evalPureNamedSnapPSM :: NamedSnapPSM Identity a b -> [a] -> [b]
+evalPureNamedSnapPSM ns xs = runIdentity (evalNamedSnapPSM ns xs)
+
+-- | Capture a versioned, schema-hashed, component-keyed 'CircuitSnapshot' of a
+-- compiled 'NamedSnapPSM'.
+checkpointNamedSnapshot :: NamedSnapPSM m a b -> CircuitSnapshot
+checkpointNamedSnapshot (NamedSnapPSM hash _ enc _ psm) =
+  CircuitSnapshot
+    { csVersion    = circuitSnapshotVersion
+    , csSchemaHash = hash
+    , csEntries    = enc (getState psm)
+    }
+
+-- | Encode a 'NamedSnapPSM' checkpoint as lazy JSON bytes.
+checkpointNamedJSON :: NamedSnapPSM m a b -> BL.ByteString
+checkpointNamedJSON = Aeson.encode . checkpointNamedSnapshot
+
+-- | Strictly validate a 'CircuitSnapshot' and hot-restore it into a compiled
+-- 'NamedSnapPSM'.
+restoreNamedSnapshot :: CircuitSnapshot -> NamedSnapPSM m a b -> Either String (NamedSnapPSM m a b)
+restoreNamedSnapshot snap (NamedSnapPSM hash keys enc dec psm) = do
+  entries <- validateSnapshot hash keys snap
+  s'      <- dec entries
+  Right (NamedSnapPSM hash keys enc dec (setState s' psm))
+
+-- | Decode JSON bytes and strictly restore them into a compiled 'NamedSnapPSM'.
+restoreNamedJSON :: BL.ByteString -> NamedSnapPSM m a b -> Either String (NamedSnapPSM m a b)
+restoreNamedJSON bs machine =
+  Aeson.eitherDecode bs >>= (`restoreNamedSnapshot` machine)
 
 --------------------------------------------------------------------------------
 -- Internal Netlist Lowering for Mermaid & Graphviz DOT

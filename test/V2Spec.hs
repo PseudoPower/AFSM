@@ -7,21 +7,27 @@ module Main (main) where
 import Control.Arrow
 import Control.Category (Category(..))
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Concurrent.STM (atomically)
-import Control.Exception (ErrorCall(..), catch, try)
+import Control.Concurrent.STM (atomically, newTVarIO, readTVar, retry, writeTVar)
+import Control.Exception (ErrorCall(..), Exception, catch, throwIO, try)
 import Control.Monad (forM_, unless)
 import Control.Monad.Fix (MonadFix)
-import Data.Aeson (FromJSON, ToJSON)
+import Data.Aeson (FromJSON, ToJSON, Value)
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Binary (Binary)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BLC
+import Data.Char (isAsciiLower, isDigit)
 import Data.Functor.Identity (Identity(..))
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf, nub, sort)
+import qualified Data.Map.Strict as Map
 import Data.Profunctor (Choice(..), Profunctor(..), Strong(..))
 import GHC.Generics (Generic)
 import Prelude hiding (id, (.))
 import System.Exit (exitFailure)
+import System.Timeout (timeout)
 
 import Test.HUnit
 import Test.QuickCheck
@@ -43,6 +49,32 @@ data ValveMode
 instance ToJSON ValveMode
 instance FromJSON ValveMode
 instance Binary ValveMode
+
+data StageBoom = StageBoom
+  deriving (Eq, Show)
+
+instance Exception StageBoom
+
+waitUntilState :: Eq s => StageHandle s -> s -> IO ()
+waitUntilState h target = atomically $ do
+  cur <- inspectStageStateSTM h
+  if cur == target then pure () else retry
+
+assertWithin :: String -> Int -> IO a -> IO a
+assertWithin desc micros action = do
+  mRes <- timeout micros action
+  case mRes of
+    Nothing -> assertFailure (desc ++ " timed out (possible deadlock)") >> error "unreachable"
+    Just x  -> pure x
+
+expectLeftContaining :: Show a => String -> [String] -> Either String a -> IO ()
+expectLeftContaining desc needles res = case res of
+  Right x  -> assertFailure (desc ++ ": expected Left, got Right " ++ show x)
+  Left err ->
+    forM_ needles $ \needle ->
+      assertBool
+        (desc ++ ": expected " ++ show needle ++ " in error " ++ show err)
+        (needle `isInfixOf` err)
 
 --------------------------------------------------------------------------------
 -- 1. AFSM.Para HUnit Tests
@@ -175,6 +207,22 @@ paraUnitTests = TestLabel "AFSM.Para" $ TestList
           -- integral: 0.4*2 + 0.4*2 + 0.3*5 + 0.9*1 = 0.8 + 0.8 + 1.5 + 0.9 = 4.0
           assertBool "integralPSM total ~ 4.0" (abs (p4 - 4.0) < 1e-9)
         _ -> assertFailure ("Expected 4 TimedPSM outputs, got " ++ show (length outs))
+
+      -- everyPSM handles huge dt, negative dt, IEEE-754 ulp loss, and Int without hanging
+      let (evHuge, outHuge) = runIdentity (runTimedPSM (everyPSM (0.5 :: Double)) [(1e9 + 0.25, ()), (-1.0, ()), (0.3, ())])
+      assertEqual "everyPSM huge dt emits once, ignores negative dt, preserves phase"
+        [Just (), Nothing, Just ()]
+        outHuge
+      assertBool "everyPSM remaining phase ~ 0.05" (abs (getState evHuge - 0.05) < 1e-6)
+      let (evUnder, outUnder) = runIdentity (runTimedPSM (everyPSM (1e-3 :: Double)) [(1e30, ())])
+      assertEqual "everyPSM extreme dt terminates and emits" [Just ()] outUnder
+      assertBool "everyPSM extreme dt phase in [0, period)" (getState evUnder >= 0 && getState evUnder < 1e-3)
+      let (evInf, outInf) = runIdentity (runTimedPSM (everyPSM (0.5 :: Double)) [(1 / 0, ())])
+      assertEqual "everyPSM Infinity dt terminates and emits" [Just ()] outInf
+      assertEqual "everyPSM Infinity dt resets phase to 0" 0 (getState evInf)
+      let (evInt, outInt) = runIdentity (runTimedPSM (everyPSM (10 :: Int)) [(maxBound `div` 2, ()), (3, ())])
+      assertEqual "everyPSM Int large dt does not overflow" [Just (), Nothing] outInt
+      assertBool "everyPSM Int phase in [0, 10)" (getState evInt >= 0 && getState evInt < 10)
   ]
 
 --------------------------------------------------------------------------------
@@ -377,6 +425,136 @@ circuitUnitTests = TestLabel "AFSM.Circuit" $ TestList
         ("[in]" `isInfixOf` ascii && "[out]" `isInfixOf` ascii)
       assertBool "ASCII contains loop banner"
         ("feedback (pll)" `isInfixOf` ascii)
+
+  , TestCase $ do
+      -- Deterministic schema hash format & pure refactor invariance
+      let coreA = snapComponent "AccA" (foldlPSM (+) (0 :: Int))
+          coreB = snapComponent "DelayB" (delayPSM (0 :: Int))
+          coreC = snapComponent "AccC" (foldlPSM (+) (1 :: Int))
+          cBase    = coreA >>> coreB >>> coreC :: SnapCircuit Identity Int Int
+          cRight   = coreA >>> (coreB >>> coreC) :: SnapCircuit Identity Int Int
+          cArr     = (coreA >>> namedArr "plus1" (+ 1)) >>> coreB >>> (fmap (* 2) coreC)
+          cId      = id >>> coreA >>> id >>> coreB >>> coreC >>> id
+          hBase    = circuitSchemaHash cBase
+          isHex16 s = length s == 16 && all (\ch -> isDigit ch || (isAsciiLower ch && ch <= 'f')) s
+      assertBool "Schema hash is 16 lowercase hex chars" (isHex16 hBase)
+      assertEqual "Schema hash is deterministic" hBase (circuitSchemaHash cBase)
+      assertEqual "Associative CSeq has same schema hash" hBase (circuitSchemaHash cRight)
+      assertEqual "Pure arr/fmap refactor keeps schema hash" hBase (circuitSchemaHash cArr)
+      assertEqual "Identity wrappers keep schema hash" hBase (circuitSchemaHash cId)
+      assertEqual "first id collapses to CId hash"
+        (circuitSchemaHash (id :: SnapCircuit Identity (Int, Int) (Int, Int)))
+        (circuitSchemaHash (first id :: SnapCircuit Identity (Int, Int) (Int, Int)))
+      assertEqual "second arr collapses to CId hash"
+        (circuitSchemaHash (id :: SnapCircuit Identity (Int, Int) (Int, Int)))
+        (circuitSchemaHash (second (namedArr "inc" (+ 1)) :: SnapCircuit Identity (Int, Int) (Int, Int)))
+      -- Pure-only circuit omits null entries
+      let pureOnly = namedArr "inc" (+ 1) >>> id :: SnapCircuit Identity Int Int
+          pureSnap = snapshotSnapCircuit pureOnly
+      assertEqual "Pure-only snapshot has empty components map" Map.empty (csEntries pureSnap)
+      case restoreSnapCircuitFrom (pureSnap { csEntries = Map.singleton "ghost" (Aeson.toJSON (1 :: Int)) }) pureOnly of
+        res -> expectLeftContaining "Pure-only rejects extra key" ["ghost"] (fmap (const ()) res)
+
+  , TestCase $ do
+      -- Schema hash sensitivity to topology, slot, branch, and loop name changes
+      let a = snapComponent "A" (foldlPSM (+) (0 :: Int)) :: SnapCircuit Identity Int Int
+          b = snapComponent "B" (delayPSM (0 :: Int)) :: SnapCircuit Identity Int Int
+          diffPairs =
+            [ ("CSeq reorder", circuitSchemaHash (a >>> b), circuitSchemaHash (b >>> a))
+            , ("CPar slot", circuitSchemaHash (a *** id :: SnapCircuit Identity (Int, Int) (Int, Int)), circuitSchemaHash (id *** a :: SnapCircuit Identity (Int, Int) (Int, Int)))
+            , ("CFanout slot", circuitSchemaHash (a &&& namedArr "k" id), circuitSchemaHash (namedArr "k" id &&& a))
+            , ("CFirst vs CSecond", circuitSchemaHash (first a :: SnapCircuit Identity (Int, Int) (Int, Int)), circuitSchemaHash (second a :: SnapCircuit Identity (Int, Int) (Int, Int)))
+            , ("CLeft vs CRight", circuitSchemaHash (left a :: SnapCircuit Identity (Either Int Int) (Either Int Int)), circuitSchemaHash (right a :: SnapCircuit Identity (Either Int Int) (Either Int Int)))
+            , ("CChoice reorder", circuitSchemaHash (a +++ b), circuitSchemaHash (b +++ a))
+            , ("CFanin reorder", circuitSchemaHash (a ||| b), circuitSchemaHash (b ||| a))
+            , ("CLoop rename", circuitSchemaHash (namedLoop "l1" (first a)), circuitSchemaHash (namedLoop "l2" (first a)))
+            ]
+      forM_ diffPairs $ \(desc, h1, h2) ->
+        assertBool (desc ++ " must change schema hash") (h1 /= h2)
+
+  , TestCase $ do
+      -- Collision-free component key disambiguation
+      let d1 = snapComponent "acc" (foldlPSM (+) (0 :: Int)) :: SnapCircuit Identity Int Int
+          d2 = snapComponent "acc" (foldlPSM (+) (0 :: Int)) :: SnapCircuit Identity Int Int
+          d3 = snapComponent "acc" (foldlPSM (+) (0 :: Int)) :: SnapCircuit Identity Int Int
+          lit = snapComponent "acc#1" (foldlPSM (+) (0 :: Int)) :: SnapCircuit Identity Int Int
+          lit2 = snapComponent "acc#1" (foldlPSM (+) (0 :: Int)) :: SnapCircuit Identity Int Int
+      assertEqual "Unique names stay unchanged"
+        ["FeedbackDelay", "LeftAcc", "RightDelay", "PeakTracker"]
+        (componentKeys sampleSnapCircuit)
+      assertEqual "Triple duplicate names"
+        ["acc#1", "acc#2", "acc#3"]
+        (componentKeys (d1 >>> d2 >>> d3))
+      assertEqual "Skip literal colliding key"
+        ["acc#2", "acc#3", "acc#1"]
+        (componentKeys (d1 >>> d2 >>> lit))
+      assertEqual "Skip colliding duplicates too"
+        ["acc#2", "acc#3", "acc#1#1", "acc#1#2"]
+        (componentKeys (d1 >>> d2 >>> lit >>> lit2))
+
+  , TestCase $ do
+      -- NamedSnapPSM JSON object shape, duplicate-name round-trip & cross-restore with static SnapCircuit
+      let baseC = snapComponent "Acc" (foldlPSM (+) (0 :: Int))
+          dupCircuit :: SnapCircuit Identity Int Int
+          dupCircuit = baseC >>> snapComponent "Acc" (delayPSM (5 :: Int))
+          ns0 = compileNamedSnapCircuit dupCircuit
+          (nsMid, out1) = execPureNamedSnapPSM ns0 [3, 4]
+          bytes = checkpointNamedJSON nsMid
+      assertEqual "Duplicate compiled keys" ["Acc#1", "Acc#2"] (namedComponentKeys nsMid)
+      assertEqual "Named schema hash matches circuit" (circuitSchemaHash dupCircuit) (namedSchemaHash nsMid)
+      case Aeson.decode bytes :: Maybe Value of
+        Just (Aeson.Object obj) ->
+          assertEqual "Exact JSON snapshot top-level fields"
+            ["components", "schemaHash", "version"]
+            (sort (map Key.toString (KeyMap.keys obj)))
+        other -> assertFailure ("Expected JSON object, got " ++ show other)
+      let expectedCont = evalPureNamedSnapPSM nsMid [10, 20]
+      assertEqual "Duplicate circuit outputs" [5, 3] out1
+      case restoreNamedJSON bytes (compileNamedSnapCircuit dupCircuit) of
+        Left err -> assertFailure ("restoreNamedJSON failed: " ++ err)
+        Right restored ->
+          assertEqual "NamedSnapPSM duplicate round-trip continuation"
+            expectedCont
+            (evalPureNamedSnapPSM restored [10, 20])
+      -- Cross-interop: NamedSnapPSM checkpoint -> static SnapCircuit -> NamedSnapPSM
+      case restoreSnapCircuitJSON bytes dupCircuit of
+        Left err -> assertFailure ("restoreSnapCircuitJSON failed: " ++ err)
+        Right restoredAst -> do
+          let recompiled = compileNamedSnapCircuit restoredAst
+          assertEqual "Cross-restored AST -> NamedSnapPSM continuation"
+            expectedCont
+            (evalPureNamedSnapPSM recompiled [10, 20])
+          assertEqual "Cross-restored snapshot matches"
+            (checkpointNamedSnapshot nsMid)
+            (snapshotSnapCircuit restoredAst)
+      -- Cross-refactor restore: m >>> id -> fmap id m (same schemaHash & keys!)
+      let m1 = compileNamedSnapCircuit (snapComponent "Sum" (foldlPSM (+) (0 :: Int)) >>> id :: SnapCircuit Identity Int Int)
+          m2 = compileNamedSnapCircuit (fmap (+ 100) (snapComponent "Sum" (foldlPSM (+) (0 :: Int))) :: SnapCircuit Identity Int Int)
+          (m1Mid, _) = execPureNamedSnapPSM m1 [2, 3]
+      case restoreNamedJSON (checkpointNamedJSON m1Mid) m2 of
+        Left err -> assertFailure ("Expected pure-refactor cross-restore to succeed: " ++ err)
+        Right m2Restored ->
+          assertEqual "Pure-refactor cross-restore continues from state=5"
+            [109]
+            (evalPureNamedSnapPSM m2Restored [4])
+
+  , TestCase $ do
+      -- Strict validation errors on both restoreNamedSnapshot and restoreSnapCircuitFrom
+      let ns = compileNamedSnapCircuit sampleSnapCircuit
+          goodSnap = checkpointNamedSnapshot ns
+          badVerSnap = goodSnap { csVersion = 2 }
+          badHashSnap = goodSnap { csSchemaHash = "0000000000000000" }
+          badKeysSnap = goodSnap
+            { csEntries = Map.insert "ExtraNode" (Aeson.toJSON (9 :: Int)) (Map.delete "LeftAcc" (csEntries goodSnap)) }
+          badValSnap = goodSnap
+            { csEntries = Map.insert "LeftAcc" (Aeson.toJSON "not-an-int") (csEntries goodSnap) }
+          checkBoth desc snap needles = do
+            expectLeftContaining ("Named " ++ desc) needles (fmap (const ()) (restoreNamedSnapshot snap ns))
+            expectLeftContaining ("Static " ++ desc) needles (fmap (const ()) (restoreSnapCircuitFrom snap sampleSnapCircuit))
+      checkBoth "version mismatch" badVerSnap ["1", "2"]
+      checkBoth "schema hash mismatch" badHashSnap [namedSchemaHash ns, "0000000000000000"]
+      checkBoth "key mismatch" badKeysSnap ["LeftAcc", "ExtraNode"]
+      checkBoth "component decode error" badValSnap ["Component 'LeftAcc':"]
   ]
 
 --------------------------------------------------------------------------------
@@ -487,6 +665,186 @@ concurrentUnitTests = TestLabel "AFSM.Concurrent" $ TestList
                    error "boom" >> pure False)
                 `catch` (\(ErrorCall _) -> pure True)
       assertBool "withBoundedStage propagates exception after cleaning up worker" caught
+
+  , TestCase $ do
+      -- writeBoundedChanUntil unit checks
+      ch <- newBoundedChan 1
+      okWrite <- atomically (writeBoundedChanUntil (pure False) ch (1 :: Int))
+      assertEqual "Enqueues when open and not full" True okWrite
+      abortVar <- newTVarIO True
+      okAbort <- atomically (writeBoundedChanUntil (readTVar abortVar) ch 2)
+      assertEqual "Returns False immediately when abort is True on full queue" False okAbort
+      atomically (writeTVar abortVar False)
+      wDone <- newEmptyMVar
+      _ <- forkIO $ do
+        res <- atomically (writeBoundedChanUntil (readTVar abortVar) ch 2)
+        putMVar wDone res
+      threadDelay 5000
+      atomically (writeTVar abortVar True)
+      wRes <- assertWithin "writeBoundedChanUntil wake on abort" 1000000 (takeMVar wDone)
+      assertEqual "Blocked writer woke with False on abort" False wRes
+
+      wDone2 <- newEmptyMVar
+      atomically (writeTVar abortVar False)
+      _ <- forkIO $ do
+        res <- atomically (writeBoundedChanUntil (readTVar abortVar) ch 3)
+        putMVar wDone2 res
+      threadDelay 5000
+      closeBoundedChanIO ch
+      wRes2 <- assertWithin "writeBoundedChanUntil wake on close" 1000000 (takeMVar wDone2)
+      assertEqual "Blocked writer woke with False on close" False wRes2
+      okClosed <- atomically (writeBoundedChanUntil (pure False) ch 4)
+      assertEqual "Returns False immediately on closed channel" False okClosed
+
+  , TestCase $ do
+      -- Stage 2 stop unblocks Stage 1 when midChan is full
+      inCh  <- newBoundedChan 4
+      outCh <- newBoundedChan 4
+      entered1 <- newEmptyMVar
+      gate1    <- newEmptyMVar
+      let stg1 = mkPSM (\s x -> let !s' = s + 1 in pure (s', x)) (0 :: Int)
+          stg2 = mkPSM (\s x -> do
+            if s == 0
+              then putMVar entered1 () >> takeMVar gate1
+              else pure ()
+            let !s' = s + 1
+            pure (s', x)) (0 :: Int)
+      (h1, h2) <- connectBoundedStages 1 stg1 stg2 inCh outCh
+      writeBoundedChanIO inCh (1 :: Int)
+      assertWithin "Stage 2 entered step1" 1000000 (takeMVar entered1)
+      -- 2nd item fills midChan (cap=1); 3rd item parks Stage 1 in writeBoundedChanUntil
+      writeBoundedChanIO inCh 2
+      writeBoundedChanIO inCh 3
+      assertWithin "Stage 1 processed 3rd item and parked on midChan" 1000000 (waitUntilState h1 3)
+      requestStopStage h2
+      putMVar gate1 ()
+      r2 <- assertWithin "Stage 2 stopStage" 1000000 (waitStage h2)
+      r1 <- assertWithin "Stage 1 reverse shutdown on full midChan" 1000000 (waitStage h1)
+      assertEqual "Stage 2 exited Right 1" (Right 1) (either (Left . show) Right r2)
+      assertEqual "Stage 1 exited Right 3" (Right 3) (either (Left . show) Right r1)
+      outClosed <- atomically (isClosedBoundedChan outCh)
+      assertEqual "outChan closed after Stage 2 stop" True outClosed
+
+  , TestCase $ do
+      -- Stage 2 stop unblocks Stage 1 when inChan is open and empty
+      inCh  <- newBoundedChan 2
+      outCh <- newBoundedChan 2
+      let stg1 = hoistPSM (pure . runIdentity) (foldlPSM (+) (0 :: Int))
+          stg2 = hoistPSM (pure . runIdentity) (foldlPSM (+) (0 :: Int))
+      (h1, h2) <- connectBoundedStages 2 stg1 stg2 inCh outCh
+      r2 <- assertWithin "stopStage h2 with empty inChan" 1000000 (stopStage h2)
+      r1 <- assertWithin "Stage 1 wakes on empty inChan" 1000000 (waitStage h1)
+      assertEqual "Stage 2 exited Right 0" (Right 0) (either (Left . show) Right r2)
+      assertEqual "Stage 1 exited Right 0" (Right 0) (either (Left . show) Right r1)
+      outClosed <- atomically (isClosedBoundedChan outCh)
+      assertEqual "outChan closed" True outClosed
+
+  , TestCase $ do
+      -- Stage 2 crash unblocks Stage 1 on both full midChan and empty inChan
+      -- (a) full midChan
+      inCh1  <- newBoundedChan 4
+      outCh1 <- newBoundedChan 4
+      entered <- newEmptyMVar
+      gate    <- newEmptyMVar
+      let s1 = mkPSM (\s x -> let !s' = s + 1 in pure (s', x)) (0 :: Int)
+          s2Crash = mkPSM (\_ _ -> do
+            putMVar entered ()
+            takeMVar gate
+            throwIO StageBoom) (0 :: Int)
+      (h1, h2) <- connectBoundedStages 1 s1 s2Crash inCh1 outCh1
+      writeBoundedChanIO inCh1 (1 :: Int)
+      assertWithin "Crash Stage 2 entered" 1000000 (takeMVar entered)
+      writeBoundedChanIO inCh1 2
+      writeBoundedChanIO inCh1 3
+      assertWithin "Stage 1 parked on full midChan before crash" 1000000 (waitUntilState h1 3)
+      putMVar gate ()
+      r2 <- assertWithin "Stage 2 crash observed" 1000000 (waitStage h2)
+      r1 <- assertWithin "Stage 1 wakes after Stage 2 crash (full midChan)" 1000000 (waitStage h1)
+      assertBool "Stage 2 returned Left StageBoom" (either (("StageBoom" `isInfixOf`) . show) (const False) r2)
+      assertEqual "Stage 1 exited Right 3" (Right 3) (either (Left . show) Right r1)
+      outClosed1 <- atomically (isClosedBoundedChan outCh1)
+      assertEqual "outChan1 closed on Stage 2 crash" True outClosed1
+
+      -- (b) empty inChan
+      inCh2  <- newBoundedChan 2
+      outCh2 <- newBoundedChan 2
+      (h1b, h2b) <- connectBoundedStages 2 s1 s2Crash inCh2 outCh2
+      writeBoundedChanIO inCh2 (1 :: Int)
+      assertWithin "Stage 1 processed item before crash" 1000000 (waitUntilState h1b 1)
+      assertWithin "Crash Stage 2b entered" 1000000 (takeMVar entered)
+      putMVar gate ()
+      r2b <- assertWithin "Stage 2 crash observed (empty inChan)" 1000000 (waitStage h2b)
+      r1b <- assertWithin "Stage 1 wakes after Stage 2 crash (empty inChan)" 1000000 (waitStage h1b)
+      assertBool "Stage 2b returned Left StageBoom" (either (("StageBoom" `isInfixOf`) . show) (const False) r2b)
+      assertEqual "Stage 1b exited Right 1" (Right 1) (either (Left . show) Right r1b)
+      outClosed2 <- atomically (isClosedBoundedChan outCh2)
+      assertEqual "outChan2 closed on Stage 2 crash" True outClosed2
+
+  , TestCase $ do
+      -- stopStage h1 while midChan is full does not deadlock, and h2 drains buffered items
+      inCh  <- newBoundedChan 4
+      outCh <- newBoundedChan 4
+      entered <- newEmptyMVar
+      gate    <- newEmptyMVar
+      let stg1 = mkPSM (\s x -> let !s' = s + 1 in pure (s', x * 10)) (0 :: Int)
+          stg2 = mkPSM (\s x -> do
+            if s == 0
+              then putMVar entered () >> takeMVar gate
+              else pure ()
+            let !s' = s + 1
+            pure (s', x)) (0 :: Int)
+      (h1, h2) <- connectBoundedStages 1 stg1 stg2 inCh outCh
+      writeBoundedChanIO inCh (1 :: Int)
+      assertWithin "Stage 2 entered before stopStage h1" 1000000 (takeMVar entered)
+      writeBoundedChanIO inCh 2
+      writeBoundedChanIO inCh 3
+      assertWithin "Stage 1 parked on full midChan" 1000000 (waitUntilState h1 3)
+      r1 <- assertWithin "stopStage h1 on full midChan" 1000000 (stopStage h1)
+      assertEqual "Stage 1 exited Right 3" (Right 3) (either (Left . show) Right r1)
+      putMVar gate ()
+      drained <- assertWithin "Drain outCh after h1 stop" 1000000 (drainBoundedChan outCh)
+      r2 <- assertWithin "Stage 2 drained buffered items" 1000000 (waitStage h2)
+      assertEqual "Stage 2 drained items 10 and 20" [10, 20] drained
+      assertEqual "Stage 2 final state is 2" (Right 2) (either (Left . show) Right r2)
+
+  , TestCase $ do
+      -- stopStage h2 while outChan is full tears down both stages without deadlock
+      inCh  <- newBoundedChan 2
+      outCh <- newBoundedChan 1
+      writeBoundedChanIO outCh (999 :: Int)
+      let stg1 = mkPSM (\s x -> let !s' = s + 1 in pure (s', x)) (0 :: Int)
+          stg2 = mkPSM (\s x -> let !s' = s + 1 in pure (s', x)) (0 :: Int)
+      (h1, h2) <- connectBoundedStages 2 stg1 stg2 inCh outCh
+      writeBoundedChanIO inCh 1
+      assertWithin "Stage 2 parked on full outChan" 1000000 (waitUntilState h2 1)
+      r2 <- assertWithin "stopStage h2 on full outChan" 1000000 (stopStage h2)
+      r1 <- assertWithin "Stage 1 wakes after h2 stop" 1000000 (waitStage h1)
+      assertEqual "Stage 2 exited Right 1" (Right 1) (either (Left . show) Right r2)
+      assertEqual "Stage 1 exited Right 1" (Right 1) (either (Left . show) Right r1)
+
+  , TestCase $ do
+      -- External closeBoundedChan outChan tears down both stages (empty inChan and full outChan)
+      inCh1  <- newBoundedChan 2
+      outCh1 <- newBoundedChan 2
+      let stg = mkPSM (\s x -> let !s' = s + 1 in pure (s', x :: Int)) (0 :: Int)
+      (h1, h2) <- connectBoundedStages 2 stg stg inCh1 outCh1
+      closeBoundedChanIO outCh1
+      r2 <- assertWithin "Stage 2 exits on external outChan close (empty)" 1000000 (waitStage h2)
+      r1 <- assertWithin "Stage 1 exits on external outChan close (empty)" 1000000 (waitStage h1)
+      assertEqual "Stage 2a Right 0" (Right 0) (either (Left . show) Right r2)
+      assertEqual "Stage 1a Right 0" (Right 0) (either (Left . show) Right r1)
+
+      inCh2  <- newBoundedChan 2
+      outCh2 <- newBoundedChan 1
+      writeBoundedChanIO outCh2 (777 :: Int)
+      (h1b, h2b) <- connectBoundedStages 2 stg stg inCh2 outCh2
+      writeBoundedChanIO inCh2 1
+      assertWithin "Stage 2b parked on full outChan" 1000000 (waitUntilState h2b 1)
+      closeBoundedChanIO outCh2
+      r2b <- assertWithin "Stage 2b exits on external outChan close (full)" 1000000 (waitStage h2b)
+      r1b <- assertWithin "Stage 1b exits on external outChan close (full)" 1000000 (waitStage h1b)
+      assertEqual "Stage 2b Right 1" (Right 1) (either (Left . show) Right r2b)
+      assertEqual "Stage 1b Right 1" (Right 1) (either (Left . show) Right r1b)
   ]
 
 --------------------------------------------------------------------------------
@@ -608,6 +966,28 @@ prop_circuitCompilationEquivalence xs =
       outSome   = evalPureSomePSM (compileCircuit asSomeCircuit) xs
   in (outSnap === outDirect) .&&. (outSnap === outSome)
 
+prop_namedSnapCircuitCheckpointMidStream :: [Either Int Int] -> [Either Int Int] -> Property
+prop_namedSnapCircuitCheckpointMidStream xs1 xs2 =
+  let base = compileNamedSnapCircuit sampleSnapCircuit
+      (_, fullOut) = execPureNamedSnapPSM base (xs1 ++ xs2)
+      (mid, out1)  = execPureNamedSnapPSM base xs1
+      bytes        = checkpointNamedJSON mid
+  in case restoreNamedJSON bytes (compileNamedSnapCircuit sampleSnapCircuit) of
+       Left _         -> property False
+       Right restored ->
+         let (_, out2) = execPureNamedSnapPSM restored xs2
+         in (out1 ++ out2) === fullOut
+
+prop_componentKeysUnique :: [String] -> Property
+prop_componentKeysUnique names =
+  let circuit = foldr
+        (\nm acc -> snapComponent nm (delayPSM (0 :: Int)) >>> acc)
+        id
+        names :: SnapCircuit Identity Int Int
+      keys = componentKeys circuit
+  in (length keys === length (componentNames circuit))
+       .&&. (nub keys === keys)
+
 prop_compatRoundTrips :: [Int] -> Property
 prop_compatRoundTrips xs =
   let p = foldlPSM (+) (0 :: Int) >>>> delayPSM 0
@@ -627,6 +1007,8 @@ runQuickCheckSuite = do
     , quickCheckResult prop_sumPSMBranchIsolation
     , quickCheckResult prop_snapPSMCheckpointMidStream
     , quickCheckResult prop_circuitCompilationEquivalence
+    , quickCheckResult prop_namedSnapCircuitCheckpointMidStream
+    , quickCheckResult prop_componentKeysUnique
     , quickCheckResult prop_compatRoundTrips
     ]
   pure (all isSuccessResult results)

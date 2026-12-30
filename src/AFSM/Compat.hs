@@ -99,11 +99,11 @@ sfToSomePSM :: Applicative m => SF a b -> SomePSM m a b
 sfToSomePSM = hidePSM . sfToPSM
 
 -- | Wrap a legacy recursive 'SFM' as a 'PSM' whose state is the current 'SFM'.
-sfmToPSM :: Functor m => SFM m a b -> PSM m (SFM m a b) a b
-sfmToPSM sfm0 = PSM sfm0 (\(SFM f) a -> fmap id (f a))
+sfmToPSM :: SFM m a b -> PSM m (SFM m a b) a b
+sfmToPSM sfm0 = PSM sfm0 (\(SFM f) a -> f a)
 
 -- | Wrap a legacy recursive 'SFM' into a v0.2 'SomePSM' arrow.
-sfmToSomePSM :: Functor m => SFM m a b -> SomePSM m a b
+sfmToSomePSM :: SFM m a b -> SomePSM m a b
 sfmToSomePSM = hidePSM . sfmToPSM
 
 --------------------------------------------------------------------------------
