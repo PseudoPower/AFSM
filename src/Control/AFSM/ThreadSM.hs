@@ -15,24 +15,19 @@ module Control.AFSM.ThreadSM (
   writeList2TChan,
   outputTChan,
   tryOutputTChan,
-  ThreadSM(..),
+  ThreadSM,
   idTSM,
   composeTSM,
 ) where
 
-import Control.Category
-import Control.Arrow
 import Control.Monad
 
 import Control.Concurrent
-import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Concurrent.STM.TChan
-import Data.IORef
 
 
 writeList2TChan :: TChan a -> [a] -> IO ()
-writeList2TChan ch ls = sequence_ (map (\x -> atomically $ writeTChan ch x) ls)
+writeList2TChan ch ls = mapM_ (\x -> atomically $ writeTChan ch x) ls
 
 outputTChan :: TChan a -> (a -> IO ()) -> IO ()
 outputTChan ch f = do
@@ -40,7 +35,7 @@ outputTChan ch f = do
   forever $ do
     a <- atomically $ readTChan mych
     f a
-    
+
 tryOutputTChan :: TChan a -> (a -> IO ()) -> IO ()
 tryOutputTChan ch f = do
   mych <- atomically $ dupTChan ch

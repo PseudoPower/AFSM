@@ -13,25 +13,20 @@ module Data.AFSM.ThreadSF.CoreType (
   writeList2TChan,
   outputTChan,
   tryOutputTChan,
-  
-  ThreadSF(..),
+
+  ThreadSF,
   idTSF,
   composeTSF,
 ) where
 
-import Control.Category
-import Control.Arrow
 import Control.Monad
 
 import Control.Concurrent
-import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Concurrent.STM.TChan
-import Data.IORef
 
 
 writeList2TChan :: TChan a -> [a] -> IO ()
-writeList2TChan ch ls = sequence_ (map (\x -> atomically $ writeTChan ch x) ls)
+writeList2TChan ch ls = mapM_ (\x -> atomically $ writeTChan ch x) ls
 
 outputTChan :: TChan a -> (a -> IO ()) -> IO ()
 outputTChan ch f = do
@@ -39,7 +34,7 @@ outputTChan ch f = do
   forever $ do
     a <- atomically $ readTChan mych
     f a
-    
+
 tryOutputTChan :: TChan a -> (a -> IO ()) -> IO ()
 tryOutputTChan ch f = do
   mych <- atomically $ dupTChan ch
@@ -65,4 +60,3 @@ composeTSF tsf1 tsf0 = \ta -> do
   (xs, tb) <- tsf0 ta
   (ys, tc) <- tsf1 tb
   return (xs ++ ys, tc)
-

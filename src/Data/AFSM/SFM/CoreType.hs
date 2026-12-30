@@ -18,12 +18,11 @@ newSFM :: (Monad m) => (s -> a -> m (SFM m a b, b)) -> s -> m (SFM m a b)
 newSFM f s = return (SFM (f s))
 
 simpleSFM :: (Monad m) => (s -> a -> m (s, b)) -> s -> m (SFM m a b)
-simpleSFM f0 s = return (SFM (f1 f0 s))
+simpleSFM f0 s0 = return (SFM (f1 f0 s0))
   where
-    f1 f0 s a = do
-      (s', b) <- (f0 s a)
-      return (SFM (f1 f0 s'), b)
-      
-      
--- newtype STFM m s a b = STFM (s -> a -> m ((STFM m s a b, s), b))
+    f1 f s a = do
+      (s', b) <- f s a
+      return (SFM (f1 f s'), b)
 
+
+-- newtype STFM m s a b = STFM (s -> a -> m ((STFM m s a b, s), b))

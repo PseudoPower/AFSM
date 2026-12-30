@@ -13,29 +13,41 @@
 -----------------------------------------------------------------------------
 
 module Data.AFSM.SF (
-  
+
   SF(..),
   newSF,
   simpleSF,
-  
+  sfstep,
+
   STF(..),
   transSTF2SF,
   transSF2STF,
-  
+
   buildSrc,
   simpleSrc,
-  
+
   idSF,
   arrSF,
   constSF,
   delaySF,
   foldlSF,
   foldlDelaySF,
-  
+
   Event(..),
+  isEvent,
+  isNoEvent,
+  fromEvent,
+  eventToMaybe,
+  maybeToEvent,
+  extractEventsSF,
   holdSF,
   dropSF,
   filterSF,
+  iEdgeSF,
+  edgeSF,
+  eventSF,
+  slowdownSF,
+  accumSF,
 
   -- module Data.AFSM.SF.FunctorSF,
   FunctorSF(..),
@@ -44,13 +56,11 @@ module Data.AFSM.SF (
   sfbind,
   execSF,
   bindSF,
-  
-) where
 
-import Control.Category
-import Control.Arrow
+) where
 
 import Data.AFSM.SF.CoreType
 import Data.AFSM.SF.Core
-import Data.AFSM.SF.STF
+import Data.AFSM.SF.Event
+import Data.AFSM.SF.STF ()
 import Data.AFSM.SF.FunctorSF

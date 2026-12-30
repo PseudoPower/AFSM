@@ -2,6 +2,9 @@ test.hs
 *~
 *.DS_Store
 dist
+dist-newstyle/
+cabal.project.local*
+.ghc.environment.*
 cabal-dev
 *.o
 *.hi

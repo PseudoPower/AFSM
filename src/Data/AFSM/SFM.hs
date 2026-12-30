@@ -16,11 +16,10 @@ module Data.AFSM.SFM (
   SFM(..),
   newSFM,
   simpleSFM,
+  sfmstep,
+  delaySFM,
 
 ) where
-
-import Control.Category
-import Control.Arrow
 
 import Data.AFSM.SFM.CoreType
 import Data.AFSM.SFM.Core

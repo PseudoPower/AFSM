@@ -46,7 +46,7 @@ st (SM _ s) = s
 -- | It is the same with the SM constructor.
 newSM :: (s -> a -> (SM s a b, b)) -> s -> SM s a b
 {-# INLINE newSM #-}
-newSM tf s = SM (TF tf) s
+newSM f s = SM (TF f) s
 
 -- | build a simple SM which have only one TF.
 simpleSM :: (s -> a -> (s, b)) -> s -> SM s a b
@@ -68,7 +68,7 @@ simplChcSM cf s = simpleSM f s
 -}
 
 instance (Show s) => Show (SM s a b) where
-  show (SM f s) = show s
+  show (SM _ s) = show s
 
 -- | 'SMH' is the type of the state machine with hidden or no storage.
 --   It is the same type with

@@ -39,9 +39,11 @@ instance Show Token where
   show End = ""
 
 -- 3 * (2 - 3) + (4 - 2 * 3)
+test1 :: [Token]
 test1 = [Num 3, Op Mul, L, Num 2, Op Sub, Num 3, R, Op Add, L, Num 4, Op Sub, Num 2, Op Mul, Num 3, R, End]
 
 -- 3 + 4 * 2 / (1 - 5) * 2 + 3
+test2 :: [Token]
 test2 = [Num 3, Op Add, Num 4, Op Mul, Num 2, Op Div, L, Num 1, Op Sub, Num 5, R, Op Mul, Num 2, Op Add, Num 3, End]
 
 
@@ -49,13 +51,13 @@ test2 = [Num 3, Op Add, Num 4, Op Mul, Num 2, Op Div, L, Num 1, Op Sub, Num 5, R
 
 trans0 :: [Token] -> Token -> ([Token], [Token])
 trans0 xs End = ([End], xs)
-trans0 xs (Num x) = (xs, [(Num x)])
+trans0 xs (Num x) = (xs, [Num x])
 trans0 xs L = (L:xs, [])
-trans0 xs R = let (x0, x1) = span (L /= ) xs in (tail $ x1, x0)
+trans0 xs R = let (x0, x1) = span (L /=) xs in (drop 1 x1, x0)
 trans0 xs op =
   (op:x1, x0)
   where
-    f0 = (\x -> x == (Op Mul) || x == (Op Div))
+    f0 = (\x -> x == Op Mul || x == Op Div)
     (x0, x1) = span f0 xs
 
 
@@ -68,7 +70,10 @@ trans0 xs op =
 in2post :: SM [Token] Token [Token]
 in2post = simpleSM trans0 [End]
 
+post1 :: [Token]
 post1 = concat $ getRet in2post test1
+
+post2 :: [Token]
 post2 = concat $ getRet in2post test2
 
 f :: Op -> Int -> Int -> Int
@@ -78,9 +83,11 @@ f Mul x y = x * y
 f Div x y = quot x y
 
 trans1 :: [Int] -> Token -> ([Int], Maybe Int)
-trans1 xs End = if (null xs) then (xs, Just 0) else ([], Just $ head xs)
-trans1 xs (Num x) = (x:xs, Nothing)
-trans1 (x:y:xs) (Op o) = ((f o y x):xs, Nothing)
+trans1 [] End        = ([], Just 0)
+trans1 (x:_) End     = ([], Just x)
+trans1 xs (Num x)    = (x:xs, Nothing)
+trans1 (x:y:xs) (Op o) = (f o y x : xs, Nothing)
+trans1 xs _          = (xs, Nothing)
 
 -- the SM evaluating postfix expression
 --
@@ -140,21 +147,23 @@ parseOp '+' = Op Add
 parseOp '-' = Op Sub
 parseOp '*' = Op Mul
 parseOp '/' = Op Div
+parseOp _   = End
 
 parseStr :: String -> [Token]
-parseStr [] = [End]
-parseStr (x:xs) =
-  if elem x ",\n" then End : (parseStr xs)
-  else if x == ' ' then parseStr xs
-  else if isNum x then
-    let (ys, zs) = span isNum xs in (Num $ read (x:ys)):(parseStr zs)
-  else if elem x "()+-*/" then
-    (parseOp x):(parseStr xs)
-  else
-    parseStr xs
+parseStr = go False
+  where
+    go False [] = []
+    go True  [] = [End]
+    go hasTok (x:xs)
+      | elem x ",\n" = if hasTok then End : go False xs else go False xs
+      | x == ' '     = go hasTok xs
+      | isNum x      = let (ys, zs) = span isNum xs in Num (read (x:ys)) : go True zs
+      | elem x "()+-*/" = parseOp x : go True xs
+      | otherwise    = go hasTok xs
 
-main = do
-  getContents >>= (mapM_ putStrLn).(map show).(calc.parseStr)
+main :: IO ()
+main =
+  getContents >>= mapM_ (putStrLn . show) . calc . parseStr
 
 -- input samples
 -- 3 * (2 - 3) + (4 - 2 * 3), 3 + 4 * 2 / (1 - 5) * 2 + 3

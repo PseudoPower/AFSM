@@ -19,7 +19,6 @@ module Control.AFSM.SMFunctor where
 import Control.Monad
 
 import Control.AFSM.CoreType
-import Control.AFSM.Util
 -- import Control.AFSM.Core
 
 class SMFunctor f where
@@ -62,11 +61,11 @@ instance SMFunctor ((,) a) where
     
    
 smexecSM :: SMFunctor f => SM s a b -> SM s (f a) (f b)
-smexecSM (SM (TF f0) s0') = newSM (f1 f0) s0'
+smexecSM (SM (TF f0) s0Init) = newSM (f1 f0) s0Init
   where
-    f1 f0 s0 fa = (newSM (f1 f0') s0', fb)
+    f1 g0 s0 fa = (newSM (f1 f0') s0', fb)
       where 
-      ((SM (TF f0') s0'), fb) = smexec (newSM f0 s0) fa
+      ((SM (TF f0') s0'), fb) = smexec (newSM g0 s0) fa
       
 {-
 -- Advanced functions

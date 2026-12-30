@@ -1,3 +1,10 @@
+## 0.1.4.0
+  * Modernize Cabal configuration (`cabal-version: 2.4`) and compatibility for GHC 9.4 (`Semigroup (SF a b)`, `Monad Event`, safe `SFA` coercions, `-Wall` clean).
+  * Expose complete `Control.AFSM.*` and `Data.AFSM.*` module trees, example executables, `-fsdl-examples` flag, and `afsm-legacy-tests` test suite.
+  * Fix `ArrowLoop` state loss in `loopTF` and `loopSTF`, and ensure lazy tuple matching across `SM`, `SMH`, `TF`, `SF`, `STF`, and `SFM`.
+  * Complete `Event` combinators in `Control.AFSM` and `Data.AFSM.SF.Event`.
+  * Fix `SMMonoid` / `SMP` / `Pretty` state consistency and partial pattern hazards, and add `MVar` thread safety to `IOSFM`.
+
 ## 0.1.3.1
   * add SF data type. It is the type of stateful functions, and it is the same with SMH type without empty storage.
 
@@ -6,9 +13,9 @@
   * change `type SMState s a b = (s -> a -> (SM s a b, b))` to `newtype TF s a b = TF (s -> a -> (SM s a b, b))`. The reason is that TF is a SM without initial storage, and it is the instance of several class type.
   * change `data SM s a b = SM (SMState s a b) s` to `data SM s a b = SM (TF s a b) s`.
   * `SM s a b` is no longer an instance of Arrow, but `SM () a b` is still an instance of Arrow. `type SMH a b = SM () a b`.
-  * the `SMFunctor` class, and `smfmap` helps you to use `SM s a b` as a normal function. 
+  * the `SMFunctor` class, and `smfmap` helps you to use `SM s a b` as a normal function.
   * more examples.
-  
+
 Now, the GADTs extension has been removed, and a lot of things should been cleared up. For now, I just keep them right there.
 
 `SM a b` has became to `SM s a b`, so it is not an instance of the Arrow class anymore. Instead, we are able to keep the information about each machine's storage. Also, we provide the same Arrow functions, such as `<<<<`, `>>>>`, `****` and `&&&&`.
@@ -26,5 +33,4 @@ Although our original idea is removing `Time` concept and adding `Storage` conce
   * the ArrowApp instance
   * new functions: foldlSM, foldlDelaySM, delaySM, concatSM.
   * working on Event, several undefined functions about Event.
-  * It's always hard to pick a name! 'Event', 'Evnt', 'Ev' or 'E'? 
- 
+  * It's always hard to pick a name! 'Event', 'Evnt', 'Ev' or 'E'?

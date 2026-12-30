@@ -12,19 +12,18 @@
 module Toys where
 
 -- import System.Random
-import Data.Tuple
 
 import Data.Sequence (Seq, empty, (|>), ViewL(..), viewl)
 
 import Control.AFSM
-import Control.AFSM.Event
 
 ----------
 -- Fibs --
 ----------
 
 -- the nice code from experts.
-fibs = 0 : 1 : zipWith (+) fibs (tail fibs)
+fibs :: [Int]
+fibs = 0 : 1 : zipWith (+) fibs (drop 1 fibs)
 
 -- make beginners' life easier.
 --   the SM stores f_n and f_{n+1},
@@ -33,6 +32,7 @@ fibs = 0 : 1 : zipWith (+) fibs (tail fibs)
 fibsSM :: SM (Int, Int) () Int
 fibsSM = simpleSM (\(a, b) () -> ((b, a+b), a)) (0, 1)
 
+ourfibs :: [Int]
 ourfibs = simpleSrc fibsSM
 
 -------------------
@@ -60,7 +60,8 @@ ltest (x:xs) a = if mod a x == 0 then False else if x * x > a then True else lte
 -- [2,3,5,...]
 -- origin_primes = filter (ltest origin_primes) [2..]
 -- The problem is the first prime number should be given by hand.
-origin_primes = 2:(filter (ltest origin_primes) [3..])
+origin_primes :: [Int]
+origin_primes = 2 : filter (ltest origin_primes) [3..]
 
 seqtest :: (ViewL Int) -> Int -> Bool
 seqtest EmptyL _ = True
@@ -80,6 +81,5 @@ primeSM = simpleSM f empty
         (sq, NoEvent)
 
 -- [2,3,5,...]
-primes = extractEvents $ smfmap (primeSM) [2..]
-
---
+primes :: [Int]
+primes = extractEvents $ smfmap primeSM [2..]

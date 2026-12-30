@@ -11,17 +11,11 @@
 
 module Main where
 
-import Control.Arrow
-import Control.Monad
-
-import Data.SF
-import Data.SF.IOSF
-import Data.Maybe
+import Data.AFSM.SF
+import Data.AFSM.ThreadSF
 
 import Control.Concurrent
 import Control.Concurrent.STM
-import Control.Concurrent.STM.TChan
-import Data.IORef
 
 {-
 psMV = newMVar ()
@@ -44,18 +38,18 @@ in2ret :: SF Int (Maybe Int)
 in2ret = simpleSF (\s x -> (s + x, Just (s + x))) 0
 
 
-
+main :: IO ()
 main = do
   tc <- newBroadcastTChanIO
-  tf <- newThreadSF in2ret
-  ret <- tf tc
-  
+  tf <- sf2TSF in2ret
+  (_, ret) <- tf tc
+
   tc1 <- newBroadcastTChanIO
-  tf1 <- newThreadSF in2ret
-  ret1 <- tf1 tc1
-    
-  forkIO $ outputTChan ret (putStrLn.show)
-  forkIO $ outputTChan ret1 (putStrLn.show)
-  forkIO $ delayTChan 1 tc
-  forkIO $ delayTChan 10000 tc1
+  tf1 <- sf2TSF in2ret
+  (_, ret1) <- tf1 tc1
+
+  _ <- forkIO $ outputTChan ret (putStrLn . show)
+  _ <- forkIO $ outputTChan ret1 (putStrLn . show)
+  _ <- forkIO $ delayTChan 1 tc
+  _ <- forkIO $ delayTChan 10000 tc1
   getContents >>= putStrLn

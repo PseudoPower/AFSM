@@ -20,30 +20,33 @@ module Control.AFSM (
   -- module Control.Arrow,
 
   Event(..),
+  extractEvents,
 
   SMFunctor(..),
-  
+
   -- * The 'TF' type
   TF(..),
-  
+
   transSM2TF,
 
   -- * The 'SM' type
   SM(..),
-  
+
   -- * SM Constructors
   newSM,
   simpleSM,
-  
+
   tf, st,
 
   -- * The 'SMH' type - SM with hidden storage
-  SMH(..),
+  SMH,
 
   newSMH,
   simpleSMH,
 
   hideStorage,
+  absorbRSM,
+  absorbLSM,
 
   -- * Source Constructors
   buildSrc,
@@ -60,16 +63,25 @@ module Control.AFSM (
   foldlSM,
   foldlDelaySM,
 
+  -- * Event State Machines
+  holdSM,
+  filterSM,
+  dropSM,
+  iEdgeSM,
+  edgeSM,
+  eventOutSM,
+  eventSM,
+  slowdownSM,
 
   -- * Basic SM functions
   composeSM, (>>>>), (<<<<), (^>>>), (>>>^), (^<<<), (<<<^),
 
   firstSM, secondSM, (****), (&&&&),
-  
+
   leftSM, rightSM, (++++), (||||),
-  
+
   loopSM,
-  
+
 
   absorb,
   merge,
@@ -85,7 +97,6 @@ module Control.AFSM (
 
 ) where
 
-import Control.Arrow
 import Control.AFSM.CoreType
 import Control.AFSM.Util
 import Control.AFSM.Core

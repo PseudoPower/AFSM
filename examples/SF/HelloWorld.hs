@@ -13,8 +13,7 @@ module HelloWorld where
 
 import Control.Arrow
 
-import Data.SF
-import Data.Maybe
+import Data.AFSM.SF
 
 -- | x_i donates the ith element of the input, y_i donates the ith element of the output.
 
@@ -29,7 +28,7 @@ import Data.Maybe
 -- >>> sfmap sumSF test0
 -- [1,3,6,10]
 sumSF :: SF Int Int
-sumSF  = simpleSF (\s a -> (s+a, s+a)) 0 
+sumSF  = simpleSF (\s a -> (s+a, s+a)) 0
 
 -- | y_n = x_n + 1
 -- >>> sfmap plusOneSF test0
@@ -48,11 +47,13 @@ timesTwoSF  = arrSF (\a -> a * 2)
 -- | y_n = \sum_{i=1}^n x_i * 2
 -- >>> sfmap ttSF test0
 -- [2,6,12,20]
-ttSF = timesTwoSF >>> sumSF 
+ttSF :: SF Int Int
+ttSF = timesTwoSF >>> sumSF
 
 -- | y_n = (x_n + 1, x_n * 2)
 -- >>> sfmap ptSF test0
 -- [(2,2),(3,4),(4,6),(5,8)]
+ptSF :: SF Int (Int, Int)
 ptSF = plusOneSF &&& timesTwoSF
 
 
@@ -67,13 +68,13 @@ mergeOutSF :: SF (Int, Int) Int
 mergeOutSF = arrSF (\(a, b) -> a + b)
 
 
--- | A stack with three operations, push, pop and return the maximum integer in the stack.  
-data StackOP 
+-- | A stack with three operations, push, pop and return the maximum integer in the stack.
+data StackOP
   = Push Int
   | Pop
   | Max
   deriving Show
-  
+
 {-
 
 -- | A naive implementation, and the max operation takes O(n) running time.
@@ -86,40 +87,42 @@ popStk [] = ([], 0)
 popStk (x:xs)  = (xs, x)
 
 maxStk :: [Int] -> ([Int], Int)
-maxStk [] =  ([], 0) 
-maxStk s  = (s, maxList s)  
-             
+maxStk [] =  ([], 0)
+maxStk s  = (s, maxList s)
+
 maxList :: [Int] -> Int
 maxList [] = 0
-maxList (x:xs) = max x (maxList xs) 
+maxList (x:xs) = max x (maxList xs)
 
 initial = []
 
--}           
+-}
 
 -- | A better implementation, and the max operation takes O(1) running time. And we use one more stack to maintain the maximum value.
 pushStk :: ([Int], [Int]) -> Int -> (([Int], [Int]), Int)
-pushStk ([],[]) a = (([a],[a]), a)
-pushStk ((x:xs), (y:ys))  a = if a >= y then ((a:x:xs, a:y:ys), a) else ((a:x:xs, y:ys), a)
+pushStk (xs, []) a     = ((a:xs, [a]), a)
+pushStk (xs, y:ys) a   = if a >= y then ((a:xs, a:y:ys), a) else ((a:xs, y:ys), a)
 
 popStk :: ([Int], [Int]) -> (([Int], [Int]), Int)
-popStk ([],[]) = (([],[]), 0)
-popStk ((x:xs), (y:ys)) = if x == y then ((xs, ys), x) else ((xs, y:ys), x)
+popStk ([], ys)        = (([], ys), 0)
+popStk (x:xs, [])      = ((xs, []), x)
+popStk (x:xs, y:ys)    = if x == y then ((xs, ys), x) else ((xs, y:ys), x)
 
 maxStk :: ([Int], [Int]) -> (([Int], [Int]), Int)
-maxStk ([], [])  =  (([], []), 0) 
-maxStk ((x:xs), (y:ys)) = (((x:xs), (y:ys)), y)  
+maxStk (xs, [])        = ((xs, []), 0)
+maxStk (xs, y:ys)      = ((xs, y:ys), y)
 
+initial :: ([Int], [Int])
 initial = ([],[])
 
 -- | switching the alogrithm without touching the code outside.
-sf s (Push a) =  pushStk s a
-sf s Pop = popStk s
-sf s Max =  maxStk s
+sf :: ([Int], [Int]) -> StackOP -> (([Int], [Int]), Int)
+sf s (Push a) = pushStk s a
+sf s Pop      = popStk s
+sf s Max      = maxStk s
 
 -- |
 -- >>> sfmap maxSF [Push 5, Push 3, Push 2, Max, Push 7, Max, Pop, Max]
 -- [5,3,2,5,7,7,7,5]
 maxSF :: SF StackOP Int
-maxSF = simpleSF sf initial 
-
+maxSF = simpleSF sf initial

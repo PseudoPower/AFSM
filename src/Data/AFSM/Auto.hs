@@ -9,14 +9,8 @@
 -- Portability :  portable
 -----------------------------------------------------------------------------
 
--- {-# LANGUAGE ExistentialQuantification #-}
--- {-# LANGUAGE FlexibleInstances, UndecidableInstances #-}
-{-# LANGUAGE RankNTypes, ImpredicativeTypes, ExistentialQuantification #-}
+{-# LANGUAGE ExistentialQuantification #-}
 module Data.AFSM.Auto where
-
-import Control.Category
-import Control.Arrow
-import Control.Monad
 
 -- | Control.Arrow.Transformer.Automaton
 -- data Auto f a b = forall f. (Arrow f) => Auto (f a (Auto f a b, b))
@@ -40,18 +34,18 @@ class Auto z where
 instance Auto (->) where
   step f a = (f, f a)
 -}
-  
+
 instance Auto AUTO where
   step (AUTO t) a = (AUTO (step z), b)
-    where 
+    where
     (z, b) = t a
-  
-  
+
+
 {-
 instance Auto z => Category z where
   id = idAuto
   (.) = composeAuto
-  
+
 idAuto :: Auto z => z a a
 idAuto = build (\a -> (idAuto, a))
 
@@ -64,4 +58,3 @@ composeAuto zbc zab = build f
         (zab', b) = step zab a
         (zbc', c) = step zbc b
 -}
-        

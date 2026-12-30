@@ -9,40 +9,32 @@
 -- Portability :  portable
 -----------------------------------------------------------------------------
 
-{-# LANGUAGE Unsafe #-}
-{-# LANGUAGE MagicHash #-}
--- {-# LANGUAGE ExistentialQuantification #-}
-
-
 module Data.AFSM.SFA where
 
 import Prelude hiding ((.))
--- import Data.Coerce
-
-import GHC.Prim
 
 import Control.Category
-import Control.Arrow
+import Control.Arrow (arr)
 
 import Data.AFSM.SF
 
 newtype SFA a b = SFA (SF a [b])
 
 simpleSFA :: (s -> a -> (s, [b])) -> s -> SFA a b
-simpleSFA f s = unsafeCoerce# (simpleSF f s)
+simpleSFA f s = SFA (simpleSF f s)
 
 
 -- Category instance
 
 instance Category SFA where
-  id  = unsafeCoerce# idSFA
-  (.) = unsafeCoerce# composeSFA
+  id = SFA idSFA
+  SFA sf1 . SFA sf0 = SFA (composeSFA sf1 sf0)
 
 idSFA :: SF a [a]
 idSFA = arr (\x -> [x])
 
 composeSFA :: SF b [c] -> SF a [b] -> SF a [c]
-composeSFA sf1 sf0 = (bindSF sf1).sf0
+composeSFA sf1 sf0 = (bindSF sf1) . sf0
 
 
 sfaexec' :: SF a [b] -> [a] -> (SF a [b], [b])
@@ -51,7 +43,9 @@ sfaexec' sf as = (sf', concat bss)
     (sf', bss) = sfexec sf as
 
 sfaexec :: SFA a b -> [a] -> (SFA a b, [b])
-sfaexec = unsafeCoerce# sfaexec'
+sfaexec (SFA sf) as = (SFA sf', bs)
+  where
+    (sf', bs) = sfaexec' sf as
 
 -- not an instance of Arrow class
 

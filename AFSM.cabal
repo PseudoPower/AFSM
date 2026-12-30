@@ -1,10 +1,12 @@
+cabal-version:       2.4
 name:                AFSM
-version:             0.1.3.1
+version:             0.1.4.0
 synopsis:            Arrowized functional state machines
-description: Arrowized functional state machines.
-             This module is inspired by Yampa and the paper
-             /Functional Reactive Programming, Continued*/ written by
-             Henrik Nilsson, Antony Courtney and John Peterson.
+description:
+  Arrowized functional state machines.
+  This module is inspired by Yampa and the paper
+  /Functional Reactive Programming, Continued/ written by
+  Henrik Nilsson, Antony Courtney and John Peterson.
 homepage:            https://github.com/PseudoPower/AFSM
 license:             MIT
 license-file:        LICENSE
@@ -16,10 +18,24 @@ build-type:          Simple
 extra-source-files:
   README.md
   CHANGELOG.md
+  docs/models.md
+  docs/notes.md
+  examples/SM/Clock.hs
+  examples/SM/Elevator.hs
   examples/SM/HelloWorld.hs
   examples/SM/RPN.hs
   examples/SM/Toys.hs
-cabal-version:       >=1.10
+  examples/SF/Clock.hs
+  examples/SF/HelloWorld.hs
+  examples/SF/RPN.hs
+  examples/SF/loop.hs
+  examples/SFM/Elevator.hs
+
+flag sdl-examples
+  description: Build SDL2 graphical examples (afsm-clock)
+  default:     False
+  manual:      True
+
 library
   exposed-modules:
     Control.AFSM
@@ -29,16 +45,98 @@ library
     Control.AFSM.SMFunctor
     Control.AFSM.SMH
     Control.AFSM.TF
+    Control.AFSM.ThreadSM
     Control.AFSM.Util
-    Data.SF
-    Data.SF.Core
-    Data.SF.CoreType
-  -- other-modules:
-  other-extensions:    Arrows, FlexibleInstances
-  build-depends:       base >= 4.7 && < 5
+    Control.AFSM.Draft.SMMonoid
+    Control.AFSM.Draft.SMP
+    Control.AFSM.Draft.Pretty
+    Data.AFSM
+    Data.AFSM.Auto
+    Data.AFSM.SFA
+    Data.AFSM.SF
+    Data.AFSM.SF.Core
+    Data.AFSM.SF.CoreType
+    Data.AFSM.SF.Event
+    Data.AFSM.SF.FunctorSF
+    Data.AFSM.SF.STF
+    Data.AFSM.SFM
+    Data.AFSM.SFM.Core
+    Data.AFSM.SFM.CoreType
+    Data.AFSM.ThreadSF
+    Data.AFSM.ThreadSF.CoreType
+    Data.AFSM.ThreadSF.IOSF
+    Data.AFSM.ThreadSF.IOSFM
+  other-extensions:
+    Arrows
+    ExistentialQuantification
+    FlexibleInstances
+  build-depends:
+    base >= 4.16 && < 5,
+    containers,
+    stm
   ghc-options:         -Wall
   hs-source-dirs:      src
   default-language:    Haskell2010
+
+executable afsm-rpn
+  main-is:             RPN.hs
+  hs-source-dirs:      examples/SM
+  build-depends:
+    base >= 4.16 && < 5,
+    AFSM
+  ghc-options:         -Wall
+  default-language:    Haskell2010
+
+executable afsm-sf-rpn
+  main-is:             RPN.hs
+  hs-source-dirs:      examples/SF
+  build-depends:
+    base >= 4.16 && < 5,
+    AFSM,
+    stm
+  ghc-options:         -Wall -threaded
+  default-language:    Haskell2010
+
+executable afsm-sfm-elevator
+  main-is:             Elevator.hs
+  hs-source-dirs:      examples/SFM
+  build-depends:
+    base >= 4.16 && < 5,
+    AFSM,
+    stm
+  ghc-options:         -Wall -threaded
+  default-language:    Haskell2010
+
+executable afsm-clock
+  if !flag(sdl-examples)
+    buildable: False
+  main-is:             Clock.hs
+  hs-source-dirs:      examples/SF
+  build-depends:
+    base >= 4.16 && < 5,
+    AFSM,
+    StateVar,
+    linear,
+    sdl2,
+    stm,
+    time
+  ghc-options:         -Wall -threaded
+  default-language:    Haskell2010
+
+test-suite afsm-legacy-tests
+  type:                exitcode-stdio-1.0
+  main-is:             LegacySpec.hs
+  hs-source-dirs:      test
+  build-depends:
+    base >= 4.16 && < 5,
+    AFSM,
+    HUnit,
+    QuickCheck,
+    containers,
+    stm
+  ghc-options:         -Wall -threaded
+  default-language:    Haskell2010
+
 source-repository head
-  type: git
+  type:     git
   location: git@github.com:PseudoPower/AFSM.git

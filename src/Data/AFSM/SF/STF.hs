@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -Wno-orphans #-}
+
 -----------------------------------------------------------------------------
 -- |
 -- Module      :  Data.AFSM.SF.STF
@@ -20,21 +22,21 @@ import Data.AFSM.SF.CoreType
 instance Category (STF s) where
   id = idSTF
   (.) = composeSTF
-  
-  
+
+
 idSTF :: STF s a a
 idSTF = STF f
   where
     f s a = ((STF f, s), a)
-    
+
 composeSTF :: STF s b c -> STF s a b -> STF s a c
 composeSTF (STF f1) (STF f0) = STF (f2 f0 f1)
   where
-    f2 f0 f1 s a = ((STF (f2 f0' f1'), s''), c)
+    f2 g0 g1 s a = ((STF (f2 f0' f1'), s''), c)
       where
-        ((STF f0', s'), b) = f0 s a
-        ((STF f1', s''), c) = f1 s' b
-        
+        ((STF f0', s'), b)  = g0 s a
+        ((STF f1', s''), c) = g1 s' b
+
 -- Arrow
 
 instance Arrow (STF s) where
@@ -52,35 +54,35 @@ arrSTF f = STF f1
 firstSTF :: STF s a b -> STF s (a, c) (b, c)
 firstSTF (STF f0) = STF (f1 f0)
   where
-    f1 f0 s (a, c) = ((STF (f1 f0'), s'), (b, c))
+    f1 g0 s ~(a, c) = ((STF (f1 f0'), s'), (b, c))
       where
-        ((STF f0', s'), b) = f0 s a
+        (~(STF f0', s'), b) = g0 s a
 
 
 secondSTF :: STF s a b -> STF s (c, a) (c, b)
 secondSTF (STF f0) = STF (f1 f0)
   where
-    f1 f0 s (c, a) = ((STF (f1 f0'), s'), (c, b))
+    f1 g0 s ~(c, a) = ((STF (f1 f0'), s'), (c, b))
       where
-        ((STF f0', s'), b) = f0 s a
-        
+        (~(STF f0', s'), b) = g0 s a
+
 
 productSTF :: STF s a b -> STF s c d -> STF s (a, c) (b, d)
 productSTF (STF f0) (STF f1) = STF (f2 f0 f1)
   where
-    f2 f0 f1 s (a, c) = ((STF (f2 f0' f1'), s''), (b, d))
+    f2 g0 g1 s ~(a, c) = ((STF (f2 f0' f1'), s''), (b, d))
       where
-        ((STF f0', s'), b) = f0 s a
-        ((STF f1', s''), d) = f1 s' c
+        ((STF f0', s'), b)  = g0 s a
+        ((STF f1', s''), d) = g1 s' c
 
 fanoutSTF :: STF s a b -> STF s a c -> STF s a (b, c)
 fanoutSTF (STF f0) (STF f1) = STF (f2 f0 f1)
   where
-    f2 f0 f1 s a = ((STF (f2 f0' f1'), s''), (b, c))
+    f2 g0 g1 s a = ((STF (f2 f0' f1'), s''), (b, c))
       where
-        ((STF f0', s'), b) = f0 s a
-        ((STF f1', s''), c) = f1 s' a
-        
+        ((STF f0', s'), b)  = g0 s a
+        ((STF f1', s''), c) = g1 s' a
+
 -- ArrowChoice
 
 instance ArrowChoice (STF s) where
@@ -88,35 +90,35 @@ instance ArrowChoice (STF s) where
   right = rightSTF
   (+++) = sumSTF
   (|||) = faninSTF
-  
+
 leftSTF :: STF s a b -> STF s (Either a c) (Either b c)
 leftSTF (STF f0) = STF (f1 f0)
   where
-    f1 f0 s (Right c) = ((STF (f1 f0), s), Right c)
-    f1 f0 s (Left a) = ((STF (f1 f0'), s'), Left b)
+    f1 g0 s (Right c) = ((STF (f1 g0), s), Right c)
+    f1 g0 s (Left a)  = ((STF (f1 f0'), s'), Left b)
       where
-        ((STF f0', s'), b) = f0 s a
-        
+        ((STF f0', s'), b) = g0 s a
+
 rightSTF :: STF s a b -> STF s (Either c a) (Either c b)
 rightSTF (STF f0) = STF (f1 f0)
   where
-    f1 f0 s (Left c) = ((STF (f1 f0), s), Left c)
-    f1 f0 s (Right a) = ((STF (f1 f0'), s'), Right b)
+    f1 g0 s (Left c)  = ((STF (f1 g0), s), Left c)
+    f1 g0 s (Right a) = ((STF (f1 f0'), s'), Right b)
       where
-        ((STF f0', s'), b) = f0 s a
+        ((STF f0', s'), b) = g0 s a
 
 sumSTF :: STF s a b -> STF s c d -> STF s (Either a c) (Either b d)
 sumSTF (STF f0) (STF f1) = STF (f2 f0 f1)
   where
-    f2 f0 f1 s (Left a)  = let ((STF f0', s'), b) = f0 s a in ((STF (f2 f0' f1), s'), Left b)
-    f2 f0 f1 s (Right c) = let ((STF f1', s'), d) = f1 s c in ((STF (f2 f0 f1'), s'), Right d)
+    f2 g0 g1 s (Left a)  = let ((STF f0', s'), b) = g0 s a in ((STF (f2 f0' g1), s'), Left b)
+    f2 g0 g1 s (Right c) = let ((STF f1', s'), d) = g1 s c in ((STF (f2 g0 f1'), s'), Right d)
 
 faninSTF :: STF s a c -> STF s b c -> STF s (Either a b) c
 faninSTF (STF f0) (STF f1) = STF (f2 f0 f1)
   where
-    f2 f0 f1 s (Left a)  = let ((STF f0', s'), c) = f0 s a in ((STF (f2 f0' f1), s'), c)
-    f2 f0 f1 s (Right b) = let ((STF f1', s'), c) = f1 s b in ((STF (f2 f0 f1'), s'), c)
-    
+    f2 g0 g1 s (Left a)  = let ((STF f0', s'), c) = g0 s a in ((STF (f2 f0' g1), s'), c)
+    f2 g0 g1 s (Right b) = let ((STF f1', s'), c) = g1 s b in ((STF (f2 g0 f1'), s'), c)
+
 -- ArrowApply
 
 instance ArrowApply (STF s) where
@@ -127,19 +129,16 @@ appSTF = STF f
   where
     f s (STF f0, a) = ((STF f, s'), b)
       where
-        ((STF f0', s'), b) = f0 s a
+        ((_, s'), b) = f0 s a
 
 -- ArrowLoop
 
 instance ArrowLoop (STF s) where
     loop = loopSTF
-    
+
 loopSTF :: STF s (a, c) (b, c) -> STF s a b
 loopSTF (STF f0) = STF (f1 f0)
   where
-    f1 f0 s a = ((STF (f1 f0'), s), b)
+    f1 g0 s a = ((STF (f1 f0'), s'), b)
       where
-        ((STF f0', s'), (b, c)) = f0 s (a, c)
-
-
-     
+        (~(STF f0', s'), ~(b, c)) = g0 s (a, c)

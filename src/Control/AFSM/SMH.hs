@@ -1,4 +1,5 @@
 {-# LANGUAGE FlexibleInstances #-}
+{-# OPTIONS_GHC -Wno-orphans #-}
 
 -----------------------------------------------------------------------------
 -- |
@@ -12,19 +13,20 @@
 -----------------------------------------------------------------------------
 
 module Control.AFSM.SMH (
-  
+
   newSMH,
   simpleSMH,
-  
-  hideStorage
-  
+
+  hideStorage,
+  absorbRSM,
+  absorbLSM
+
 ) where
 
 import Control.Category
 import Control.Arrow
 
 import Control.AFSM.CoreType
-import Control.AFSM.Core
 
 -- | the same constructor with newSM
 newSMH :: (() -> a -> (SMH a b, b)) -> SMH a b
@@ -36,34 +38,34 @@ simpleSMH f s = newSMH (f' s)
   where
     f' s' () a' = (newSMH (f' s''), b)
       where
-        (s'', b) = f s' a' 
+        (s'', b) = f s' a'
 
 -- | hide the Storage type in the transition function.
 hideStorage :: SM s a b -> SMH a b
-hideStorage (SM (TF f) s) = newSMH (f1 f s)
-  where 
-    f1 f s () a = (newSMH (f1 f' s'), b)
+hideStorage (SM (TF f0) s0) = newSMH (f1 f0 s0)
+  where
+    f1 g s () a = (newSMH (f1 f' s'), b)
       where
-        (SM (TF f') s', b) = f s a
+        (SM (TF f') s', b) = g s a
 
 -- | absorb the right SM and hide its storage.
 absorbRSM :: SM s0 a b -> SM s1 b c -> SM s0 a c
-absorbRSM (SM (TF f0) s0) (SM (TF f1) s1) = newSM (f2 f0 f1 s1) s0
+absorbRSM (SM (TF f0) s0Init) (SM (TF f1) s1Init) = newSM (f2 f0 f1 s1Init) s0Init
   where
-    f2 f0 f1 s1 s0 a = (newSM (f2 f0' f1' s1') s0', c)
+    f2 g0 g1 s1 s0 a = (newSM (f2 f0' f1' s1') s0', c)
       where
-        (SM (TF f0') s0', b) = f0 s0 a
-        (SM (TF f1') s1', c) = f1 s1 b
+        (SM (TF f0') s0', b) = g0 s0 a
+        (SM (TF f1') s1', c) = g1 s1 b
 
 -- | absorb the left SM and hide its storage.
 absorbLSM :: SM s0 a b -> SM s1 b c -> SM s1 a c
-absorbLSM (SM (TF f0) s0) (SM (TF f1) s1) = newSM (f2 f0 f1 s0) s1
+absorbLSM (SM (TF f0) s0Init) (SM (TF f1) s1Init) = newSM (f2 f0 f1 s0Init) s1Init
   where
-    f2 f0 f1 s0 s1 a = (newSM (f2 f0' f1' s0') s1', c)
+    f2 g0 g1 s0 s1 a = (newSM (f2 f0' f1' s0') s1', c)
       where
-        (SM (TF f0') s0', b) = f0 s0 a
-        (SM (TF f1') s1', c) = f1 s1 b
-    
+        (SM (TF f0') s0', b) = g0 s0 a
+        (SM (TF f1') s1', c) = g1 s1 b
+
 -- Category instance
 
 instance Category (SM ()) where
@@ -76,12 +78,12 @@ idSMH = newSMH (\_ a -> (idSMH, a))
 composeSMH :: SMH b c -> SMH a b -> SMH a c
 composeSMH (SM (TF f1) _) (SM (TF f0) _) = newSMH (f2 f0 f1)
   where
-    f2 f0 f1 _ a = (newSMH (f2 f0' f1'), c)
+    f2 g0 g1 _ a = (newSMH (f2 f0' f1'), c)
       where
-        (SM (TF f0') _, b) = f0 () a
-        (SM (TF f1') _, c) = f1 () b
+        (SM (TF f0') _, b) = g0 () a
+        (SM (TF f1') _, c) = g1 () b
 
-        
+
 -- Arrow instance
 
 instance Arrow (SM ()) where
@@ -92,38 +94,38 @@ instance Arrow (SM ()) where
   (&&&) = fanoutSMH
 
 arrSMH :: (a -> b) -> SMH a b
-arrSMH f = newSMH (\_ a ->(arrSMH f, f a))
+arrSMH f = newSMH (\_ a -> (arrSMH f, f a))
 
 firstSMH :: SMH a b -> SMH (a, c) (b, c)
-firstSMH (SM (TF f) _) = newSMH (f1 f)
+firstSMH (SM (TF f0) _) = newSMH (f1 f0)
   where
-    f1 f _ (a, c) = (newSMH (f1 f'), (b, c))
+    f1 g _ ~(a, c) = (newSMH (f1 f'), (b, c))
       where
-        (SM (TF f') _, b) = f () a
+        (~(SM (TF f') _), b) = g () a
 
 
 secondSMH :: SMH a b -> SMH (c, a) (c, b)
-secondSMH (SM (TF f) _) = newSMH (f1 f)
+secondSMH (SM (TF f0) _) = newSMH (f1 f0)
   where
-    f1 f _ (c, a) = (newSMH (f1 f'), (c, b))
+    f1 g _ ~(c, a) = (newSMH (f1 f'), (c, b))
       where
-        (SM (TF f') _, b) = f () a
+        (~(SM (TF f') _), b) = g () a
 
 productSMH :: SMH a b -> SMH c d -> SMH (a, c) (b, d)
 productSMH (SM (TF f0) _) (SM (TF f1) _) = newSMH (f2 f0 f1)
   where
-    f2 f0 f1 _ (a, c) = (newSMH (f2 f0' f1'), (b, d))
+    f2 g0 g1 _ ~(a, c) = (newSMH (f2 f0' f1'), (b, d))
       where
-        (SM (TF f0') _, b) = f0 () a
-        (SM (TF f1') _, d) = f1 () c
+        (~(SM (TF f0') _), b) = g0 () a
+        (~(SM (TF f1') _), d) = g1 () c
 
 fanoutSMH :: SMH a b -> SMH a c -> SMH a (b, c)
 fanoutSMH (SM (TF f0) _) (SM (TF f1) _) = newSMH (f2 f0 f1)
   where
-    f2 f0 f1 _ a = (newSMH (f2 f0' f1'), (b, c))
+    f2 g0 g1 _ a = (newSMH (f2 f0' f1'), (b, c))
       where
-        (SM (TF f0') _, b) = f0 () a
-        (SM (TF f1') _, c) = f1 () a
+        (~(SM (TF f0') _), b) = g0 () a
+        (~(SM (TF f1') _), c) = g1 () a
 
 
 
@@ -138,30 +140,30 @@ instance ArrowChoice (SM ()) where
 leftSMH :: SMH a b -> SMH (Either a c) (Either b c)
 leftSMH (SM (TF f0) _) = newSMH (f1 f0)
   where
-    f1 f0 _ (Right c) = (newSMH (f1 f0), Right c)
-    f1 f0 _ (Left a) = (newSMH (f1 f0'), Left b)
+    f1 g _ (Right c) = (newSMH (f1 g), Right c)
+    f1 g _ (Left a)  = (newSMH (f1 f0'), Left b)
       where
-        (SM (TF f0') _, b) = f0 () a
+        (SM (TF f0') _, b) = g () a
 
 rightSMH :: SMH a b -> SMH (Either c a) (Either c b)
 rightSMH (SM (TF f0) _) = newSMH (f1 f0)
   where
-    f1 f0 _ (Left c) = (newSMH (f1 f0), Left c)
-    f1 f0 _ (Right a) = (newSMH (f1 f0'), Right b)
+    f1 g _ (Left c)  = (newSMH (f1 g), Left c)
+    f1 g _ (Right a) = (newSMH (f1 f0'), Right b)
       where
-        (SM (TF f0') _, b) = f0 () a
+        (SM (TF f0') _, b) = g () a
 
 sumSMH :: SMH a b -> SMH c d -> SMH (Either a c) (Either b d)
 sumSMH (SM (TF f0) _) (SM (TF f1) _) = newSMH (f2 f0 f1)
   where
-    f2 f0 f1 _ (Left a)  = let (SM (TF f0') _, b) = f0 () a in (newSMH (f2 f0' f1), Left b)
-    f2 f0 f1 _ (Right c) = let (SM (TF f1') _, d) = f1 () c in (newSMH (f2 f0 f1'), Right d)
+    f2 g0 g1 _ (Left a)  = let (SM (TF f0') _, b) = g0 () a in (newSMH (f2 f0' g1), Left b)
+    f2 g0 g1 _ (Right c) = let (SM (TF f1') _, d) = g1 () c in (newSMH (f2 g0 f1'), Right d)
 
 faninSMH :: SMH a c -> SMH b c -> SMH (Either a b) c
 faninSMH (SM (TF f0) _) (SM (TF f1) _) = newSMH (f2 f0 f1)
   where
-    f2 f0 f1 _ (Left a)  = let (SM (TF f0') _, c) = f0 () a in (newSMH (f2 f0' f1), c)
-    f2 f0 f1 _ (Right b) = let (SM (TF f1') _, c) = f1 () b in (newSMH (f2 f0 f1'), c)
+    f2 g0 g1 _ (Left a)  = let (SM (TF f0') _, c) = g0 () a in (newSMH (f2 f0' g1), c)
+    f2 g0 g1 _ (Right b) = let (SM (TF f1') _, c) = g1 () b in (newSMH (f2 g0 f1'), c)
 
 
 -- ArrowApply
@@ -185,6 +187,6 @@ instance ArrowLoop (SM ()) where
 loopSMH :: SMH (a, c) (b, c) -> SMH a b
 loopSMH (SM (TF f0) _) = newSMH (f1 f0)
   where
-    f1 f0 _ a = (newSMH (f1 f0'), b)
+    f1 g0 _ a = (newSMH (f1 f0'), b)
       where
-        (SM (TF f0') _, (b, c)) = f0 () (a, c)
+        (~(SM (TF f0') _), ~(b, c)) = g0 () (a, c)

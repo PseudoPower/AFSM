@@ -24,29 +24,29 @@ newSF f s = SF (f s)
 
 -- | the simple constructor
 simpleSF :: (s -> a -> (s, b)) -> s -> SF a b
-simpleSF f s = SF (f1 f s)
+simpleSF f0 s0 = SF (f1 f0 s0)
   where
     f1 f s a = (SF (f1 f s'), b)
       where
         (s', b) = f s a
-        
+
 newtype STF s a b = STF (s -> a -> ((STF s a b, s), b))
 
 transSTF2SF :: STF s a b -> s -> SF a b
-transSTF2SF (STF f) s = SF (f1 f s)
+transSTF2SF (STF f0) s0 = SF (f1 f0 s0)
   where
     f1 f s a = (SF (f1 f' s'), b)
       where
         ((STF f', s'), b) = f s a
-        
+
 transSF2STF :: SF (s, a) (s, b) -> STF s a b
-transSF2STF (SF f) = STF (f1 f)
+transSF2STF (SF f0) = STF (f1 f0)
   where
     f1 f s a = ((STF $ f1 f', s'), b)
       where
-        (SF f', (s', b)) = f (s, a)
-        
-data Event a 
-  = Event a 
-  | NoEvent 
+        (~(SF f'), ~(s', b)) = f (s, a)
+
+data Event a
+  = Event a
+  | NoEvent
   deriving (Show, Eq, Ord)

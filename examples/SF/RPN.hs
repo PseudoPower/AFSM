@@ -14,16 +14,13 @@
 module Main where
 
 import Control.Arrow
-import Control.Monad
 
-import Data.SF
-import Data.SF.Draft.IOSF
+import Data.AFSM.SF
+import Data.AFSM.ThreadSF
 import Data.Maybe
 
 import Control.Concurrent
 import Control.Concurrent.STM
-import Control.Concurrent.STM.TChan
-import Data.IORef
 
 -- import Data.Map (fromList, (!))
 
@@ -49,9 +46,11 @@ instance Show Token where
   show End = ""
 
 -- 3 * (2 - 3) + (4 - 2 * 3)
+test1 :: [Token]
 test1 = [Num 3, Op Mul, L, Num 2, Op Sub, Num 3, R, Op Add, L, Num 4, Op Sub, Num 2, Op Mul, Num 3, R, End]
 
 -- 3 + 4 * 2 / (1 - 5) * 2 + 3
+test2 :: [Token]
 test2 = [Num 3, Op Add, Num 4, Op Mul, Num 2, Op Div, L, Num 1, Op Sub, Num 5, R, Op Mul, Num 2, Op Add, Num 3, End]
 
 
@@ -59,13 +58,13 @@ test2 = [Num 3, Op Add, Num 4, Op Mul, Num 2, Op Div, L, Num 1, Op Sub, Num 5, R
 
 trans0 :: [Token] -> Token -> ([Token], [Token])
 trans0 xs End = ([End], xs)
-trans0 xs (Num x) = (xs, [(Num x)])
+trans0 xs (Num x) = (xs, [Num x])
 trans0 xs L = (L:xs, [])
-trans0 xs R = let (x0, x1) = span (L /= ) xs in (tail $ x1, x0)
+trans0 xs R = let (x0, x1) = span (L /=) xs in (drop 1 x1, x0)
 trans0 xs op =
   (op:x1, x0)
   where
-    f0 = (\x -> x == (Op Mul) || x == (Op Div))
+    f0 = (\x -> x == Op Mul || x == Op Div)
     (x0, x1) = span f0 xs
 
 
@@ -78,7 +77,10 @@ trans0 xs op =
 in2post :: SF Token [Token]
 in2post = simpleSF trans0 [End]
 
+post1 :: [Token]
 post1 = concat $ getRet in2post test1
+
+post2 :: [Token]
 post2 = concat $ getRet in2post test2
 
 f :: Op -> Int -> Int -> Int
@@ -88,9 +90,11 @@ f Mul x y = x * y
 f Div x y = quot x y
 
 trans1 :: [Int] -> Token -> ([Int], Maybe Int)
-trans1 xs End = if (null xs) then (xs, Just 0) else ([], Just $ head xs)
-trans1 xs (Num x) = (x:xs, Nothing)
-trans1 (x:y:xs) (Op o) = ((f o y x):xs, Nothing)
+trans1 [] End        = ([], Just 0)
+trans1 (x:_) End     = ([], Just x)
+trans1 xs (Num x)    = (x:xs, Nothing)
+trans1 (x:y:xs) (Op o) = (f o y x : xs, Nothing)
+trans1 xs _          = (xs, Nothing)
 
 -- the SF evaluating postfix expression
 --
@@ -151,40 +155,48 @@ parseOp '+' = Op Add
 parseOp '-' = Op Sub
 parseOp '*' = Op Mul
 parseOp '/' = Op Div
+parseOp _   = End
 
 parseStr :: String -> [Token]
-parseStr [] = [End]
-parseStr (x:xs) =
-  if elem x ",\n" then End : (parseStr xs)
-  else if x == ' ' then parseStr xs
-  else if isNum x then
-    let (ys, zs) = span isNum xs in (Num $ read (x:ys)):(parseStr zs)
-  else if elem x "()+-*/" then
-    (parseOp x):(parseStr xs)
-  else
-    parseStr xs
+parseStr = go False
+  where
+    go False [] = []
+    go True  [] = [End]
+    go hasTok (x:xs)
+      | elem x ",\n" = if hasTok then End : go False xs else go False xs
+      | x == ' '     = go hasTok xs
+      | isNum x      = let (ys, zs) = span isNum xs in Num (read (x:ys)) : go True zs
+      | elem x "()+-*/" = parseOp x : go True xs
+      | otherwise    = go hasTok xs
 
 {-
 main = do
   getContents >>= (mapM_ putStrLn).(map show).(calc.parseStr)
 -}
 
+main :: IO ()
 main = do
   s <- getContents
+  let tokens  = parseStr s
+      numEnds = length (filter (== End) tokens)
   tc <- newBroadcastTChanIO
-  tf <- newThreadSF in2ret
-  ret <- tf tc
-  -- forM_ (parseStr s) (\t -> do (putStrLn.show) t; atomically $ writeTChan tc t; tryOutputTChan ret (putStrLn.show))
-  forkIO $ outputTChan ret 
-    (\x -> case x of 
-      (Just a) -> putStrLn $ show a
-      Nothing -> return ()
-    )
-  writeList2TChan tc (parseStr s)
-  -- sequence_ (map (\t -> do atomically $ writeTChan tc t;) (parseStr s))
-  
-  -- forM_ test1 (\t -> do (putStrLn.show) t; atomically $ writeTChan tc t; tryOutputTChan ret (putStrLn.show))
-  -- writeList2TChan tc test1
+  tsf <- sf2TSF in2ret
+  (tids, ret) <- tsf tc
+  myret <- atomically $ dupTChan ret
+  done <- newEmptyMVar
+  readerTid <- forkIO $ do
+    let consume 0 = putMVar done ()
+        consume n = do
+          mx <- atomically $ readTChan myret
+          case mx of
+            Just a -> do
+              putStrLn (show a)
+              consume (n - 1)
+            Nothing -> consume n
+    consume numEnds
+  writeList2TChan tc tokens
+  takeMVar done
+  mapM_ killThread (readerTid : tids)
 
 -- input samples
 -- 3 * (2 - 3) + (4 - 2 * 3), 3 + 4 * 2 / (1 - 5) * 2 + 3
