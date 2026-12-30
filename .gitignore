@@ -3,6 +3,7 @@ test.hs
 *.DS_Store
 dist
 dist-newstyle/
+dist-release/
 cabal.project.local*
 .ghc.environment.*
 cabal-dev

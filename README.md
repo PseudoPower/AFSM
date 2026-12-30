@@ -17,9 +17,11 @@ AFSM v0.2 modernizes the 2016 explicit-storage state machine thesis into a closu
 ### Quickstart (Build, Test & Demo)
 
 ```bash
-cabal build all -fsdl-examples
+cabal build all
 cabal test --test-show-details=direct
-cabal run afsm-v2-demo
+cabal run afsm-v2-demo -fexamples
+# Optional: build all CLI + SDL2 graphical examples
+cabal build all -fexamples -fsdl-examples
 ```
 
 ### Solving the 2016 `Arrow` vs `Storage` Dilemma (`SnapPSM` & `SnapCircuit`)

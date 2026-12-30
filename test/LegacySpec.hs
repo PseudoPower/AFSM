@@ -689,9 +689,11 @@ testConcurrentThreadSF = TestList
 
       inChans <- replicateM numWorkers newBroadcastTChanIO
       attached <- mapM tsf inChans
+      outChan <- case attached of
+        (_, ch) : _ -> pure ch
+        []          -> assertFailure "expected at least one attached worker" >> error "unreachable"
       let workerTids = concatMap fst attached
           -- All calls to the same `tsf` share the same underlying broadcast output TChan
-          outChan = snd (head attached)
 
       readerCh <- atomically $ dupTChan outChan
 

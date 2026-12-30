@@ -1,0 +1,188 @@
+name: Publish to Hackage
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: >-
+          Upload mode: "candidate" uploads a deletable preview at
+          hackage.haskell.org/package/AFSM-<ver>/candidate;
+          "publish" performs an irreversible official Hackage release.
+        type: choice
+        required: true
+        default: candidate
+        options:
+          - candidate
+          - publish
+      upload_docs:
+        description: Build and upload Haddock documentation tarball (--haddock-for-hackage)
+        type: boolean
+        required: true
+        default: true
+      ghc_version:
+        description: GHC version used for verification, sdist, and Haddock generation
+        type: string
+        required: true
+        default: '9.8.4'
+      dry_run:
+        description: Run all checks, tests, sdist, and Haddock packaging without uploading to Hackage
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hackage-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify, Package & Upload (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up GHC and Cabal
+        id: setup-haskell
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: ${{ inputs.ghc_version }}
+          cabal-version: latest
+
+      - name: Cache Cabal store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.setup-haskell.outputs.cabal-store }}
+            dist-newstyle/cache
+          key: ${{ runner.os }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-afsm-${{ hashFiles('AFSM.cabal') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-afsm-
+
+      - name: Update Hackage index
+        run: cabal update
+
+      - name: Run cabal check
+        run: cabal check
+
+      - name: Build dependencies
+        run: |
+          cabal build --only-dependencies all --enable-tests -fexamples
+
+      - name: Build library, examples, and tests (-Werror)
+        run: |
+          cabal build all --enable-tests -fexamples --ghc-options="-Werror -Wunused-packages"
+
+      - name: Run full test suites (legacy + v2)
+        run: |
+          cabal test all --enable-tests -fexamples --test-show-details=direct
+
+      - name: Run AFSM v0.2 demo
+        run: |
+          cabal run -v0 afsm-v2-demo -fexamples
+
+      - name: Extract package version and build sdist tarball
+        id: package
+        run: |
+          set -euo pipefail
+          PKG_NAME=$(awk '/^name:/ {print $2; exit}' AFSM.cabal)
+          PKG_VER=$(awk '/^version:/ {print $2; exit}' AFSM.cabal)
+          echo "name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p dist-release
+          cabal sdist --output-directory dist-release
+          SDIST_PATH="dist-release/${PKG_NAME}-${PKG_VER}.tar.gz"
+          test -f "${SDIST_PATH}"
+          echo "sdist=${SDIST_PATH}" >> "$GITHUB_OUTPUT"
+          ls -lh "${SDIST_PATH}"
+
+      - name: Build Haddock documentation tarball for Hackage
+        id: docs
+        if: ${{ inputs.upload_docs }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="${{ steps.package.outputs.name }}"
+          PKG_VER="${{ steps.package.outputs.version }}"
+
+          cabal haddock lib:AFSM --haddock-for-hackage --enable-doc
+          DOCS_SRC=$(find dist-newstyle -maxdepth 2 -name "${PKG_NAME}-${PKG_VER}-docs.tar.gz" | head -n 1)
+          if [ -z "${DOCS_SRC}" ] || [ ! -f "${DOCS_SRC}" ]; then
+            echo "::error::Expected Haddock tarball ${PKG_NAME}-${PKG_VER}-docs.tar.gz was not generated."
+            exit 1
+          fi
+
+          DOCS_PATH="dist-release/${PKG_NAME}-${PKG_VER}-docs.tar.gz"
+          cp "${DOCS_SRC}" "${DOCS_PATH}"
+          echo "docs=${DOCS_PATH}" >> "$GITHUB_OUTPUT"
+          ls -lh "${DOCS_PATH}"
+
+      - name: Upload release tarballs as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}-${{ steps.package.outputs.version }}-hackage-tarballs
+          path: dist-release/*.tar.gz
+          retention-days: 14
+
+      - name: Upload package (and docs) to Hackage
+        if: ${{ !inputs.dry_run }}
+        env:
+          HACKAGE_TOKEN: ${{ secrets.HACKAGE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HACKAGE_TOKEN}" ]; then
+            echo "::error::Missing repository secret HACKAGE_TOKEN. Generate an API token at https://hackage.haskell.org/users/account-management and add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          PKG_NAME="${{ steps.package.outputs.name }}"
+          PKG_VER="${{ steps.package.outputs.version }}"
+          SDIST_PATH="${{ steps.package.outputs.sdist }}"
+          DOCS_PATH="${{ steps.docs.outputs.docs }}"
+          MODE="${{ inputs.mode }}"
+
+          echo "Uploading ${SDIST_PATH} (mode=${MODE})..."
+          if [ "${MODE}" = "publish" ]; then
+            cabal upload --publish --token "${HACKAGE_TOKEN}" "${SDIST_PATH}"
+            if [ "${{ inputs.upload_docs }}" = "true" ] && [ -n "${DOCS_PATH}" ]; then
+              echo "Uploading documentation ${DOCS_PATH} (mode=${MODE})..."
+              cabal upload --publish --documentation --token "${HACKAGE_TOKEN}" "${DOCS_PATH}"
+            fi
+          else
+            cabal upload --token "${HACKAGE_TOKEN}" "${SDIST_PATH}"
+            if [ "${{ inputs.upload_docs }}" = "true" ] && [ -n "${DOCS_PATH}" ]; then
+              echo "Uploading documentation ${DOCS_PATH} (mode=${MODE})..."
+              cabal upload --documentation --token "${HACKAGE_TOKEN}" "${DOCS_PATH}"
+            fi
+          fi
+
+          if [ "${MODE}" = "publish" ]; then
+            PKG_URL="https://hackage.haskell.org/package/${PKG_NAME}-${PKG_VER}"
+          else
+            PKG_URL="https://hackage.haskell.org/package/${PKG_NAME}-${PKG_VER}/candidate"
+          fi
+
+          {
+            echo "### Hackage Upload Complete (${MODE})"
+            echo ""
+            echo "- **Package**: \`${PKG_NAME}-${PKG_VER}\`"
+            echo "- **Mode**: \`${MODE}\`"
+            echo "- **Docs uploaded**: \`${{ inputs.upload_docs }}\`"
+            echo "- **URL**: ${PKG_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dry-run summary
+        if: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo "### Hackage Dry Run Succeeded"
+            echo ""
+            echo "- **Package**: \`${{ steps.package.outputs.name }}-${{ steps.package.outputs.version }}\`"
+            echo "- **sdist**: \`${{ steps.package.outputs.sdist }}\`"
+            echo "- **docs**: \`${{ steps.docs.outputs.docs || 'skipped' }}\`"
+            echo "- Nothing was uploaded to Hackage because \`dry_run=true\`."
+          } >> "$GITHUB_STEP_SUMMARY"

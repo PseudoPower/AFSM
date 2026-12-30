@@ -1,21 +1,24 @@
-.PHONY: all build build-sdl build-strict test demo clean RPN SF-RPN Toys HelloWorld Elevator Clock
+.PHONY: all build build-examples build-sdl build-strict test demo clean RPN SF-RPN Toys HelloWorld Elevator Clock
 
 all: build test
 
 build:
 	cabal build all
 
+build-examples:
+	cabal build all -fexamples
+
 build-sdl:
-	cabal build all -fsdl-examples
+	cabal build all -fexamples -fsdl-examples
 
 build-strict:
-	cabal build all -fsdl-examples --ghc-options="-Werror"
+	cabal build all --enable-tests -fexamples -fsdl-examples --ghc-options="-Werror"
 
 test:
 	cabal test --test-show-details=direct
 
 demo:
-	cabal run afsm-v2-demo
+	cabal run afsm-v2-demo -fexamples
 
 clean:
 	cabal clean

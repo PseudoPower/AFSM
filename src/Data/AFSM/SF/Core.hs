@@ -14,7 +14,7 @@
 module Data.AFSM.SF.Core where
 
 import Prelude hiding ((.))
-import Control.Applicative
+import qualified Control.Applicative as App
 import Control.Category
 import Control.Arrow
 
@@ -108,7 +108,7 @@ seqAppSF (SF f0) (SF f1) = SF (f2 f0 f1)
         (SF f1', a) = g1 c
 
 instance Semigroup b => Semigroup (SF a b) where
-  (<>) = liftA2 (<>)
+  (<>) = App.liftA2 (<>)
 
 instance Monoid b => Monoid (SF a b) where
   mempty = pure mempty
@@ -121,9 +121,9 @@ instance Monoid b => Monoid (SF a b) where
 -}
 
 instance Num b => Num (SF a b) where
-  (+) = liftA2 (+)
-  (-) = liftA2 (-)
-  (*) = liftA2 (*)
+  (+) = App.liftA2 (+)
+  (-) = App.liftA2 (-)
+  (*) = App.liftA2 (*)
   negate = fmap negate
   abs = fmap abs
   signum = fmap signum
