@@ -40,6 +40,7 @@ import ParaArrowSpec (paraArrowQuickCheckProps, paraArrowUnitTests)
 import V3Spec (v3QuickCheckProps, v3UnitTests)
 import V4Spec (v4QuickCheckProps, v4UnitTests)
 import V5Spec (v5QuickCheckProps, v5UnitTests)
+import KernelJSONSpec (kernelJSONQuickCheckProps, kernelJSONUnitTests)
 
 --------------------------------------------------------------------------------
 -- Test Domain Types (for Mode Switching & Serialization)
@@ -1014,7 +1015,7 @@ runQuickCheckSuite = do
     , quickCheckResult prop_namedSnapCircuitCheckpointMidStream
     , quickCheckResult prop_componentKeysUnique
     , quickCheckResult prop_compatRoundTrips
-    ] ++ paraArrowQuickCheckProps ++ v3QuickCheckProps ++ v4QuickCheckProps ++ v5QuickCheckProps
+    ] ++ paraArrowQuickCheckProps ++ v3QuickCheckProps ++ v4QuickCheckProps ++ v5QuickCheckProps ++ kernelJSONQuickCheckProps
   pure (all isSuccessResult results)
   where
     isSuccessResult Success{} = True
@@ -1035,6 +1036,7 @@ allUnitTests = TestList
   , v3UnitTests
   , v4UnitTests
   , v5UnitTests
+  , kernelJSONUnitTests
   ]
 
 main :: IO ()

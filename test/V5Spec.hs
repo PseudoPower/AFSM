@@ -4,6 +4,10 @@
 module V5Spec
   ( v5UnitTests
   , v5QuickCheckProps
+    -- * Shared kernel fixtures (reused by KernelJSONSpec)
+  , tortureKernel
+  , orderPricerKernel
+  , riskBreakerKernel
   ) where
 
 import Control.Exception (finally)
@@ -1018,6 +1022,7 @@ verifyFourBackends tag rawSpec inputs = withTempDir ("diff-" ++ tag) $ \dir -> d
   spec     <- expectRight (tag ++ " validateKernel") (validateKernel rawSpec)
   refLines <- expectRight (tag ++ " Haskell reference") (runHaskellReferenceLines spec inputs)
   c99      <- expectRight (tag ++ " emitC99") (emitC99 spec)
+  c99Free  <- expectRight (tag ++ " emitC99 freestanding") (emitC99With freestandingC99Options spec)
   rustSrc  <- expectRight (tag ++ " emitRust std") (emitRust defaultRustOptions spec)
   rustNoSt <- expectRight (tag ++ " emitRust no_std") (emitRust (defaultRustOptions { roNoStd = True }) spec)
   wasmOut  <- expectRight (tag ++ " emitWasm") (emitWasm spec)
@@ -1053,6 +1058,41 @@ verifyFourBackends tag rawSpec inputs = withTempDir ("diff-" ++ tag) $ \dir -> d
       outC <- runCmdChecked (tag ++ " run C99 binary") bin [inFile]
       assertLinesEqual (tag ++ " [Haskell vs C99]") refLines (lines outC)
 
+      -- 1b. Freestanding C99 profile: libc-free kernel object (checked for
+      --     forbidden imports) linked against the same hosted harness.
+      let fDir  = dir </> "freestanding"
+          fH    = fDir </> c99HeaderName c99Free
+          fC    = fDir </> c99SourceName c99Free
+          fObj  = fDir </> "kernel.o"
+          fMain = fDir </> "harness.c"
+          fBin  = fDir </> "c99_free_runner"
+      createDirectoryIfMissing True fDir
+      writeFile fH (c99Header c99Free)
+      writeFile fC (c99Source c99Free)
+      writeFile fMain (renderC99Harness spec c99Free)
+      assertBool (tag ++ " freestanding C99 must not include <string.h>")
+        (not ("<string.h>" `isInfixOf` c99Source c99Free))
+      _ <- runCmdChecked (tag ++ " gcc freestanding -c")
+             gcc (["-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2"] ++ freestandingCFlags
+                  ++ ["-I", fDir, "-c", fC, "-o", fObj])
+      checkUndefinedSymbols (tag ++ " host freestanding object") "nm" fObj
+      _ <- runCmdChecked (tag ++ " gcc link freestanding kernel + hosted harness")
+             gcc ["-std=c99", "-O2", "-I", fDir, fObj, fMain, "-o", fBin]
+      outF <- runCmdChecked (tag ++ " run freestanding C99 binary") fBin [inFile]
+      assertLinesEqual (tag ++ " [Haskell vs freestanding C99]") refLines (lines outF)
+
+      -- 1c. Optional real ESP32 cross-compilation import checks (RISC-V
+      --     ESP32-S31 / Xtensa ESP32-S3), enabled by pointing
+      --     AFSM_ESP32_RISCV_GCC / AFSM_ESP32_XTENSA_GCC at the compilers.
+      forM_ esp32CrossTargets $ \(envVar, archFlags, tgtLabel) -> do
+        mCc <- lookupEnv envVar
+        forM_ mCc $ \cc -> forM_ ["-Os", "-O2", "-O0"] $ \optLvl -> do
+          let xObj = fDir </> ("kernel-" ++ tgtLabel ++ optLvl ++ ".o")
+          _ <- runCmdChecked (tag ++ " " ++ tgtLabel ++ " " ++ optLvl ++ " cross-compile")
+                 cc (archFlags ++ ["-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror", optLvl]
+                     ++ freestandingCFlags ++ ["-fPIC", "-I", fDir, "-c", fC, "-o", xObj])
+          checkUndefinedSymbols (tag ++ " " ++ tgtLabel ++ " " ++ optLvl) (nmFor cc) xObj
+
   -- 2. Rust live differential test (rustc -D warnings -C debug-assertions=on) + #![no_std] check
   case mRustc of
     Nothing -> when reqAll $ assertFailure "rustc not found while AFSM_REQUIRE_ALL_BACKENDS=1"
@@ -1086,6 +1126,47 @@ verifyFourBackends tag rawSpec inputs = withTempDir ("diff-" ++ tag) $ \dir -> d
       writeFile mPath (renderNodeHarness spec)
       outJs <- runCmdChecked (tag ++ " run Wasm+JS on node") node [mPath, wasmPath, inFile]
       assertLinesEqual (tag ++ " [Haskell vs Wasm+JS]") refLines (lines outJs)
+
+-- | Flags mirroring the ESP32 ELF app build (eink-firmware tools/elf_app).
+freestandingCFlags :: [String]
+freestandingCFlags = ["-ffreestanding", "-fno-builtin", "-nostdlib"]
+
+-- | Compiler-runtime symbols the ESP32 ELF app loader resolves
+-- (eink-firmware main/business/app_store/app_runtime_math.def).
+esp32RuntimeAllowlist :: [String]
+esp32RuntimeAllowlist =
+  [ "__eqdf2", "__gtdf2", "__floatsidf", "__ltdf2", "__adddf3", "__umoddi3"
+  , "__udivdi3", "__divdf3", "__muldf3", "__nedf2", "__fixunsdfdi", "__gedf2"
+  , "__subdf3"
+  ]
+
+esp32CrossTargets :: [(String, [String], String)]
+esp32CrossTargets =
+  [ ("AFSM_ESP32_RISCV_GCC",  ["-mabi=ilp32f", "-march=rv32imafc_zicsr_zifencei"], "esp32s31-riscv")
+  , ("AFSM_ESP32_XTENSA_GCC", ["-mlongcalls", "-mtext-section-literals"],          "esp32s3-xtensa")
+  ]
+
+-- | Matching @nm@ next to a cross compiler (@foo-gcc@ -> @foo-nm@); Xtensa
+-- chip-specific drivers (@xtensa-esp32s3-elf-gcc@) share @xtensa-esp-elf-nm@.
+nmFor :: FilePath -> FilePath
+nmFor cc =
+  let base = take (length cc - length "gcc") cc
+      xtensaChip = "xtensa-esp32s3-elf-"
+  in if xtensaChip `isInfixOf` base
+       then replaceSuffix xtensaChip "xtensa-esp-elf-" base ++ "nm"
+       else base ++ "nm"
+  where
+    replaceSuffix old new str =
+      let n = length str - length old
+      in if n >= 0 && drop n str == old then take n str ++ new else str
+
+checkUndefinedSymbols :: String -> FilePath -> FilePath -> IO ()
+checkUndefinedSymbols ctxLabel nmExe obj = do
+  out <- runCmdChecked (ctxLabel ++ " nm -u") nmExe ["-u", obj]
+  let syms = [ last ws | l <- lines out, let ws = words l, not (null ws) ]
+      bad  = [ x | x <- syms, x `notElem` esp32RuntimeAllowlist ]
+  unless (null bad) $
+    assertFailure (ctxLabel ++ ": freestanding object references non-allowlisted symbols: " ++ show bad)
 
 differentialUnitTests :: Test
 differentialUnitTests = TestLabel "AFSM.Codegen (4-Way Differential Verification)" $ TestList

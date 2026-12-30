@@ -81,6 +81,7 @@ module AFSM
   , module AFSM.DST
   , module AFSM.Rollback
   , module AFSM.Kernel
+  , module AFSM.Kernel.JSON
   , module AFSM.Codegen.C99
   , module AFSM.Codegen.Rust
   , module AFSM.Codegen.Wasm
@@ -104,6 +105,7 @@ import AFSM.Debug.HTML
 import AFSM.Durable
 import AFSM.Effect
 import AFSM.Kernel
+import AFSM.Kernel.JSON
 import AFSM.Migrate
 import AFSM.Para
 import AFSM.Rollback
