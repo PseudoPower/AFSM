@@ -39,6 +39,7 @@ import qualified Data.AFSM.SFM as LegacySFM
 import ParaArrowSpec (paraArrowQuickCheckProps, paraArrowUnitTests)
 import V3Spec (v3QuickCheckProps, v3UnitTests)
 import V4Spec (v4QuickCheckProps, v4UnitTests)
+import V5Spec (v5QuickCheckProps, v5UnitTests)
 
 --------------------------------------------------------------------------------
 -- Test Domain Types (for Mode Switching & Serialization)
@@ -1013,7 +1014,7 @@ runQuickCheckSuite = do
     , quickCheckResult prop_namedSnapCircuitCheckpointMidStream
     , quickCheckResult prop_componentKeysUnique
     , quickCheckResult prop_compatRoundTrips
-    ] ++ paraArrowQuickCheckProps ++ v3QuickCheckProps ++ v4QuickCheckProps
+    ] ++ paraArrowQuickCheckProps ++ v3QuickCheckProps ++ v4QuickCheckProps ++ v5QuickCheckProps
   pure (all isSuccessResult results)
   where
     isSuccessResult Success{} = True
@@ -1033,11 +1034,12 @@ allUnitTests = TestList
   , compatUnitTests
   , v3UnitTests
   , v4UnitTests
+  , v5UnitTests
   ]
 
 main :: IO ()
 main = do
-  putStrLn "=== Running AFSM v0.2/v0.3/v0.4 HUnit Suite ==="
+  putStrLn "=== Running AFSM v0.2/v0.3/v0.4/v0.5 HUnit Suite ==="
   testCounts <- runTestTT allUnitTests
   qcOk       <- runQuickCheckSuite
   let unitOk = errors testCounts == 0 && failures testCounts == 0

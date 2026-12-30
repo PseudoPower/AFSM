@@ -8,7 +8,7 @@
 -- Stability   :  experimental
 -- Portability :  non-portable (GHC extensions)
 --
--- Modernized umbrella API for AFSM v0.4 (/Arrowized Functional State Machines/):
+-- Modernized umbrella API for AFSM v0.5 (/Arrowized Functional State Machines/):
 --
 -- * "AFSM.Para": Closure-free parameterized monadic Mealy machines ('PSM')
 --   forming a @Para@ bicategory with explicit-state mode switching ('modePSM',
@@ -36,6 +36,24 @@
 --   atomic schema hot upgrades ('MigrationPlan', 'migrateAndRestoreNamed').
 -- * "AFSM.Durable": Crash-safe atomic base checkpoints, JSONL delta WAL with
 --   torn-tail recovery, idempotent compaction, and automatic startup migration.
+-- * "AFSM.Effect": Pure Outbox effect protocol ('EffectIntent', 'KernelEvent'),
+--   crash-safe idempotent 'EffectJournal', and 2-phase 'DurableEffectRunner'
+--   with crash reconciliation ('ehReconcile').
+-- * "AFSM.DST": Seeded deterministic simulation testing ('SimRng', 'FaultConfig',
+--   'runDST', 'fuzzDST') with latency/drop/duplicate/crash injection and direct
+--   'CircuitTrace' export.
+-- * "AFSM.Rollback": GGPO-style speculative rollback netcode ('RollbackEngine')
+--   with out-of-order confirmation and confirmed-frame 'IrreversibleEffect'
+--   commit fences.
+-- * "AFSM.Kernel": Two-level zero-UB synchronous circuit IR ('KernelSpec')
+--   with canonical wrapping/saturating arithmetic, exact 64-bit fixed-point
+--   ('KFixed64'), static typechecking & acyclicity proofs, host composition
+--   ('composeKernels'), and 'kernelToSnapCircuit' bridge.
+-- * "AFSM.Codegen.C99": Zero-UB, zero-allocation ISO C99 code generator
+--   (@#pragma STDC FP_CONTRACT OFF@, flat @memcpy@-snapshottable structs).
+-- * "AFSM.Codegen.Rust": Zero-panic, optionally @#![no_std]@ Rust code generator.
+-- * "AFSM.Codegen.Wasm": Direct zero-toolchain WebAssembly 1.0 binary compiler,
+--   WAT emitter, TypeScript @.d.ts@, and zero-dependency ES-module wrapper.
 -- * "AFSM.Trace": Delta-compressed circuit execution recording and branching
 --   counterfactual timeline trees ('CircuitRecorder', 'forkRecorderBranch').
 -- * "AFSM.Debug.HTML": Zero-dependency offline single-file interactive SVG
@@ -59,6 +77,13 @@ module AFSM
   , module AFSM.Verify
   , module AFSM.Migrate
   , module AFSM.Durable
+  , module AFSM.Effect
+  , module AFSM.DST
+  , module AFSM.Rollback
+  , module AFSM.Kernel
+  , module AFSM.Codegen.C99
+  , module AFSM.Codegen.Rust
+  , module AFSM.Codegen.Wasm
   , module AFSM.Trace
   , module AFSM.Debug.HTML
   , module AFSM.Concurrent
@@ -69,12 +94,19 @@ import AFSM.Circuit
 import AFSM.Circuit.Causality
 import AFSM.Circuit.Concurrent
 import AFSM.Circuit.Optimize
+import AFSM.Codegen.C99
+import AFSM.Codegen.Rust
+import AFSM.Codegen.Wasm
 import AFSM.Compat
 import AFSM.Concurrent
+import AFSM.DST
 import AFSM.Debug.HTML
 import AFSM.Durable
+import AFSM.Effect
+import AFSM.Kernel
 import AFSM.Migrate
 import AFSM.Para
+import AFSM.Rollback
 import AFSM.Snapshot
 import AFSM.Trace
 import AFSM.Verify

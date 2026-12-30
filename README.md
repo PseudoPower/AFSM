@@ -2,9 +2,9 @@
 
 Because this readme file becomes so long, I moved other models to [models.md](docs/models.md), and I am able to detail each of them without worrying about the length of the article, :)
 
-## AFSM v0.4 Architecture (`import AFSM`)
+## AFSM v0.5 Architecture (`import AFSM`)
 
-AFSM v0.4 unites **glass-box explicit-state functional circuits** (`Para` bicategory + typed GADT `CircuitF`) with a **PL/formal circuit compiler stack**, a **crash-safe durable WAL & hot-migration runtime**, and **single-source concurrent Epoch-Barrier pipelines**, while preserving full backwards compatibility with 2016 `Control.AFSM.*` and `Data.AFSM.*`:
+AFSM v0.5 unites **glass-box explicit-state functional circuits** (`Para` bicategory + typed GADT `CircuitF`) with a **PL/formal circuit compiler stack**, a **crash-safe durable WAL & Outbox effect runtime**, **Deterministic Simulation Testing (DST)**, **GGPO-style rollback netcode**, and a **two-level zero-UB kernel IR compiling bit-for-bit to ISO C99, Rust (`#![no_std]`), and WebAssembly 1.0 + TypeScript**, while preserving full backwards compatibility with 2016 `Control.AFSM.*` and `Data.AFSM.*`:
 
 | Module | Role | Key Abstractions |
 | --- | --- | --- |
@@ -17,6 +17,13 @@ AFSM v0.4 unites **glass-box explicit-state functional circuits** (`Para` bicate
 | `AFSM.Verify` | Bounded BFS formal model checking with product monitor automata & minimal counterexamples | `Spec`, `always`, `stateInvariant`, `never`, `eventuallyWithin`, `checkPSM`, `checkNamedSnapCircuit`, `renderCounterexampleMermaid`, `counterexampleToTrace` |
 | `AFSM.Migrate` | Invertible component-level diffs and atomic declarative schema hot upgrades | `SnapshotDiff`, `diffSnapshots`, `applySnapshotDiff`, `invertSnapshotDiff`, `MigrationPlan`, `renameKey`, `transformKeyTyped`, `migrateAndRestoreNamed` |
 | `AFSM.Durable` | Crash-safe atomic checkpoints, JSONL delta WAL, torn-tail recovery, and auto-migrating startup | `CheckpointStore`, `fileJournalStore`, `newMemoryStore`, `DurableConfig`, `DurableRunner`, `openDurable`, `stepDurable`, `flushDurable`, `compactDurable` |
+| `AFSM.Effect` | Pure Outbox effect protocol, crash-safe idempotent effect journal, and 2-phase crash reconciliation | `EffectTag`, `EffectKey`, `EffectIntent`, `KernelEvent`, `EffectJournal`, `fileEffectJournal`, `EffectHandler`, `ReconcileOutcome`, `DurableEffectRunner`, `stepDurableEffect`, `recoverPendingEffects` |
+| `AFSM.DST` | Seeded deterministic simulation testing with latency, drop, duplicate, and crash fault injection | `SimRng`, `SimTime`, `FaultConfig`, `defaultFaultConfig`, `chaosFaultConfig`, `DSTResult`, `runDST`, `fuzzDST` |
+| `AFSM.Rollback` | GGPO-style speculative rollback netcode with out-of-order confirmation & irreversible commit fences | `RollbackEngine`, `mkRollbackEngine`, `advancePredictedFrame`, `confirmFrameInput`, `RollbackReport` |
+| `AFSM.Kernel` | Two-level zero-UB synchronous circuit IR with exact 64-bit fixed-point, validation & composition | `KType`, `KVal`, `KExpr`, `KernelSpec`, `KFixed64`, `validateKernel`, `composeKernels`, `evalKernelStep`, `kernelToSnapCircuit` |
+| `AFSM.Codegen.C99` | Zero-UB, zero-allocation ISO C99 code generator with flat `memcpy`-snapshottable structs | `C99Output`, `emitC99` |
+| `AFSM.Codegen.Rust` | Zero-panic, optionally `#![no_std]` Rust code generator | `RustOptions`, `defaultRustOptions`, `emitRust` |
+| `AFSM.Codegen.Wasm` | Direct zero-toolchain WebAssembly 1.0 binary compiler, WAT emitter, TypeScript `.d.ts` & JS wrapper | `WasmLayout`, `WasmOutput`, `computeWasmLayout`, `emitWasm` |
 | `AFSM.Trace` | Delta-compressed execution recording and branching counterfactual timeline trees | `CircuitRecorder`, `TraceFrame`, `BranchTrace`, `CircuitTrace`, `forkRecorderBranch`, `reconstructSnapshotAt` |
 | `AFSM.Debug.HTML` | Zero-dependency offline single-file interactive SVG time-travel circuit debugger | `CircuitGraph`, `extractCircuitGraph`, `renderDebugHTML`, `writeDebugHTML` |
 | `AFSM.Concurrent` | Backpressured & multi-rate STM signal networks | `BoundedChan`, `LatestVar`, `AccumChan`, `StageHandle`, `spawnBoundedStage`, `connectBoundedStages`, `spawnPeriodicSampler`, `inspectStageState` |
@@ -28,21 +35,25 @@ AFSM v0.4 unites **glass-box explicit-state functional circuits** (`Para` bicate
 ```bash
 cabal build all
 cabal test --test-show-details=direct
+# Enforce live 4-way differential verification (Haskell == C99 == Rust == Wasm+JS)
+AFSM_REQUIRE_ALL_BACKENDS=1 cabal test --test-show-details=direct
 cabal run afsm-v2-demo -fexamples
 cabal run afsm-v3-showcase -fexamples -- --write-html /tmp
 cabal run afsm-v4-durable-pipeline -fexamples
+cabal run afsm-v5-trading-kernel -fexamples -- --emit-dir /tmp/afsm-kernel
 cabal bench afsm-bench --benchmark-options="+RTS -T"
 # Optional: build all CLI + SDL2 graphical examples
 cabal build all -fexamples -fsdl-examples
 ```
 
-### Solving the 2016 `Arrow` vs `Storage` Dilemma (`ParaArrow`, `SnapPSM` & `SnapCircuit`)
+### Solving the 2016 `Arrow` vs `Storage` Dilemma (`ParaArrow`, `SnapPSM`, `SnapCircuit` & `KernelSpec`)
 
-In 2016, keeping explicit storage (`SM s a b`) meant giving up `Arrow` / `proc` notation (and writing 4-character operators like `>>>>` / `&&&&`), while hiding storage (`SF a b` / `SMH a b`) meant losing the ability to inspect or serialize state. In v0.4:
+In 2016, keeping explicit storage (`SM s a b`) meant giving up `Arrow` / `proc` notation (and writing 4-character operators like `>>>>` / `&&&&`), while hiding storage (`SF a b` / `SMH a b`) meant losing the ability to inspect or serialize state. In v0.5:
 
 * **`PSM m s a b` + `AFSM.Para.Arrow`** keeps exact composite storage tuples `(s0, s1)` with zero per-tick closure reallocation, represents dynamic mode switching (`SwitchState`, `modePSM`, `rSwitchPSM`) as plain serializable data, and provides opt-in standard 3-character operators (`>>>`, `***`, `&&&`, `+++`, `|||`, `^>>`, `>>^`, `loop`) via `ParaCategory` / `ParaArrow` / `ParaArrowChoice` / `ParaArrowLoop` (without clashing with `Prelude` or `Control.Arrow`).
 * **`SnapPSM m a b`** packs `(ToJSON s, FromJSON s)` witnesses inside an existential `PSM`, giving full `Category`, `Arrow`, `ArrowChoice`, `ArrowLoop`, and GHC `proc` / `rec` notation **plus** whole-network JSON checkpointing and hot-restoration (`checkpointJSON` / `restoreJSON`).
-* **`SnapCircuit` & `StagedCircuit`** reify circuits into a single-source-of-truth GADT that simultaneously passes **static causality checking** (`AFSM.Circuit.Causality`), **schema-preserving optimization** (`AFSM.Circuit.Optimize`), **bounded BFS formal model checking** (`AFSM.Verify`), **atomic v1→v2 hot migration** (`AFSM.Migrate`), **crash-safe WAL persistence** (`AFSM.Durable`), **multi-threaded concurrent partitioning with Epoch Barrier global snapshots** (`AFSM.Circuit.Concurrent`), and renders directly to Mermaid, Graphviz DOT, ASCII, and an **offline interactive SVG HTML time-travel debugger** (`AFSM.Debug.HTML`).
+* **`SnapCircuit` & `StagedCircuit`** reify circuits into a single-source-of-truth GADT that simultaneously passes **static causality checking** (`AFSM.Circuit.Causality`), **schema-preserving optimization** (`AFSM.Circuit.Optimize`), **bounded BFS formal model checking** (`AFSM.Verify`), **atomic v1→v2 hot migration** (`AFSM.Migrate`), **crash-safe WAL & Outbox effect durability** (`AFSM.Durable`, `AFSM.Effect`), **seeded chaos DST** (`AFSM.DST`), **GGPO rollback** (`AFSM.Rollback`), **multi-threaded concurrent partitioning with Epoch Barrier global snapshots** (`AFSM.Circuit.Concurrent`), and renders directly to Mermaid, Graphviz DOT, ASCII, and an **offline interactive SVG HTML time-travel debugger** (`AFSM.Debug.HTML`).
+* **`KernelSpec` + C99 / Rust / WebAssembly+TS Backends** provide a two-level zero-UB synchronous circuit IR with explicit wrapping vs saturating arithmetic, total safe division, and exact 64-bit fixed-point (`KFixed64`) — verify once in Haskell (`kernelToSnapCircuit` + `AFSM.Verify`), then compile bit-for-bit identically to ISO C99, Rust (`#![no_std]`), and zero-toolchain WebAssembly 1.0 + TypeScript!
 
 ## Update notes (2016)
 
