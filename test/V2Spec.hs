@@ -37,6 +37,7 @@ import qualified Control.AFSM as LegacySM
 import qualified Data.AFSM.SF as LegacySF
 import qualified Data.AFSM.SFM as LegacySFM
 import ParaArrowSpec (paraArrowQuickCheckProps, paraArrowUnitTests)
+import V3Spec (v3QuickCheckProps, v3UnitTests)
 
 --------------------------------------------------------------------------------
 -- Test Domain Types (for Mode Switching & Serialization)
@@ -1011,7 +1012,7 @@ runQuickCheckSuite = do
     , quickCheckResult prop_namedSnapCircuitCheckpointMidStream
     , quickCheckResult prop_componentKeysUnique
     , quickCheckResult prop_compatRoundTrips
-    ] ++ paraArrowQuickCheckProps
+    ] ++ paraArrowQuickCheckProps ++ v3QuickCheckProps
   pure (all isSuccessResult results)
   where
     isSuccessResult Success{} = True
@@ -1029,11 +1030,12 @@ allUnitTests = TestList
   , circuitUnitTests
   , concurrentUnitTests
   , compatUnitTests
+  , v3UnitTests
   ]
 
 main :: IO ()
 main = do
-  putStrLn "=== Running AFSM v0.2 HUnit Suite ==="
+  putStrLn "=== Running AFSM v0.2/v0.3 HUnit Suite ==="
   testCounts <- runTestTT allUnitTests
   qcOk       <- runQuickCheckSuite
   let unitOk = errors testCounts == 0 && failures testCounts == 0

@@ -30,16 +30,29 @@
 
 module AFSM.Circuit
   ( -- * Typed Circuit GADT
-    CircuitF(..)
+    WireOp(..)
+  , evalWireOp
+  , wireOpLabel
+  , CircuitF(..)
   , Circuit
   , SnapCircuit
 
     -- * Smart Constructors
   , component
   , snapComponent
+  , mooreComponent
+  , mooreSnapComponent
+  , snapDelayCircuit
   , primCircuit
+  , moorePrimCircuit
   , namedArr
   , namedLoop
+  , wireSwap
+  , wireDup
+  , wireFst
+  , wireSnd
+  , wireAssocL
+  , wireAssocR
 
     -- * Compilation to Executable State Machines
   , compileCircuitF
@@ -65,6 +78,7 @@ module AFSM.Circuit
     -- * Runtime Named & Schema-Hashed Compiled Machine
   , NamedSnapPSM
   , compileNamedSnapCircuit
+  , compileCompactNamedSnapCircuit
   , namedSchemaHash
   , namedComponentKeys
   , stepNamedSnapPSM
@@ -78,7 +92,12 @@ module AFSM.Circuit
   , restoreNamedSnapshot
   , restoreNamedJSON
 
-    -- * Topology Rendering
+    -- * Netlist Extraction & Topology Rendering
+  , NetNodeKind(..)
+  , NetNode(..)
+  , NetEdgeStyle(..)
+  , NetEdge(..)
+  , extractNetlist
   , renderMermaid
   , renderDot
   , renderASCII
@@ -109,15 +128,47 @@ import AFSM.Para
 import AFSM.Snapshot
 
 --------------------------------------------------------------------------------
--- Typed Circuit GADT
+-- Transparent Wiring Primitives & Typed Circuit GADT
 --------------------------------------------------------------------------------
+
+-- | Pure structural wire rearrangements whose port-to-port dependencies are
+-- statically transparent to 'AFSM.Circuit.Causality' analysis.
+data WireOp a b where
+  WSwap   :: WireOp (a, b) (b, a)
+  WDup    :: WireOp a (a, a)
+  WFst    :: WireOp (a, b) a
+  WSnd    :: WireOp (a, b) b
+  WAssocL :: WireOp (a, (b, c)) ((a, b), c)
+  WAssocR :: WireOp ((a, b), c) (a, (b, c))
+
+-- | Evaluate a structural 'WireOp' as a pure Haskell function (irrefutably lazy
+-- on input pairs so wire combinators work safely inside 'CLoop' feedback).
+evalWireOp :: WireOp a b -> a -> b
+evalWireOp WSwap   = \ ~(a, b) -> (b, a)
+evalWireOp WDup    = \a -> (a, a)
+evalWireOp WFst    = \ ~(a, _) -> a
+evalWireOp WSnd    = \ ~(_, b) -> b
+evalWireOp WAssocL = \ ~(a, ~(b, c)) -> ((a, b), c)
+evalWireOp WAssocR = \ ~(~(a, b), c) -> (a, (b, c))
+{-# INLINE evalWireOp #-}
+
+-- | Human-readable diagram label for a 'WireOp'.
+wireOpLabel :: WireOp a b -> String
+wireOpLabel WSwap   = "swap"
+wireOpLabel WDup    = "dup"
+wireOpLabel WFst    = "fst"
+wireOpLabel WSnd    = "snd"
+wireOpLabel WAssocL = "assocL"
+wireOpLabel WAssocR = "assocR"
 
 -- | Reified arrow circuit AST parameterized over a primitive machine type
 -- @f :: Type -> Type -> Type@.
 data CircuitF (f :: Type -> Type -> Type) a b where
   CId     :: CircuitF f a a
   CArr    :: String -> (a -> b) -> CircuitF f a b
+  CWire   :: WireOp a b -> CircuitF f a b
   CPrim   :: String -> f a b -> CircuitF f a b
+  CMoore  :: String -> f a b -> CircuitF f a b
   CSeq    :: CircuitF f a b -> CircuitF f b c -> CircuitF f a c
   CFirst  :: CircuitF f a b -> CircuitF f (a, c) (b, c)
   CSecond :: CircuitF f a b -> CircuitF f (c, a) (c, b)
@@ -139,17 +190,42 @@ type SnapCircuit m = CircuitF (SnapPSM m)
 -- Smart Constructors
 --------------------------------------------------------------------------------
 
--- | Lift a named 'PSM' into a 'Circuit'.
+-- | Lift a named 'PSM' into a 'Circuit' (conservatively treated as Mealy /
+-- instantaneous by causality analysis).
 component :: String -> PSM m s a b -> Circuit m a b
 component name psm = CPrim name (hidePSM psm)
 
--- | Lift a named JSON-serializable 'PSM' into a 'SnapCircuit'.
+-- | Lift a named JSON-serializable 'PSM' into a 'SnapCircuit' (conservatively
+-- treated as Mealy / instantaneous by causality analysis).
 snapComponent :: (ToJSON s, FromJSON s) => String -> PSM m s a b -> SnapCircuit m a b
 snapComponent name psm = CPrim name (snapPSM psm)
+
+-- | Lift a named strictly causal (Moore / unit-delay) 'PSM' into a 'Circuit'.
+--
+-- The caller asserts that the machine's current output depends only on its
+-- prior state and /not/ on the current tick's input (for example 'delayPSM'),
+-- allowing 'AFSM.Circuit.Causality' to statically prove feedback loops safe.
+mooreComponent :: String -> PSM m s a b -> Circuit m a b
+mooreComponent name psm = CMoore name (hidePSM psm)
+
+-- | Lift a named JSON-serializable strictly causal (Moore / unit-delay) 'PSM'
+-- into a 'SnapCircuit'.
+mooreSnapComponent :: (ToJSON s, FromJSON s) => String -> PSM m s a b -> SnapCircuit m a b
+mooreSnapComponent name psm = CMoore name (snapPSM psm)
+
+-- | Convenience constructor for a named strictly causal 1-step unit-delay
+-- register in a 'SnapCircuit' (wraps 'delayPSM' as 'CMoore').
+snapDelayCircuit :: (Monad m, ToJSON a, FromJSON a) => String -> a -> SnapCircuit m a a
+snapDelayCircuit name initVal = CMoore name (snapDelay initVal)
 
 -- | Lift an arbitrary primitive arrow/machine @f a b@ into 'CircuitF'.
 primCircuit :: String -> f a b -> CircuitF f a b
 primCircuit = CPrim
+
+-- | Lift an arbitrary strictly causal (Moore) primitive arrow/machine @f a b@
+-- into 'CircuitF'.
+moorePrimCircuit :: String -> f a b -> CircuitF f a b
+moorePrimCircuit = CMoore
 
 -- | Lift a pure function with a human-readable diagram label.
 namedArr :: String -> (a -> b) -> CircuitF f a b
@@ -158,6 +234,30 @@ namedArr = CArr
 -- | Construct a feedback loop with an explicit human-readable diagram label.
 namedLoop :: String -> CircuitF f (a, c) (b, c) -> CircuitF f a b
 namedLoop = CLoop
+
+-- | Transparent pair-swap wire combinator.
+wireSwap :: CircuitF f (a, b) (b, a)
+wireSwap = CWire WSwap
+
+-- | Transparent duplication wire combinator (@a -> (a, a)@).
+wireDup :: CircuitF f a (a, a)
+wireDup = CWire WDup
+
+-- | Transparent first-projection wire combinator (@(a, b) -> a@).
+wireFst :: CircuitF f (a, b) a
+wireFst = CWire WFst
+
+-- | Transparent second-projection wire combinator (@(a, b) -> b@).
+wireSnd :: CircuitF f (a, b) b
+wireSnd = CWire WSnd
+
+-- | Transparent left-reassociation wire combinator.
+wireAssocL :: CircuitF f (a, (b, c)) ((a, b), c)
+wireAssocL = CWire WAssocL
+
+-- | Transparent right-reassociation wire combinator.
+wireAssocR :: CircuitF f ((a, b), c) (a, (b, c))
+wireAssocR = CWire WAssocR
 
 --------------------------------------------------------------------------------
 -- Instances (Zero Constraints Required at AST Construction Time)
@@ -199,7 +299,9 @@ instance ArrowLoop (CircuitF f) where
 compileCircuitF :: (ArrowChoice f, ArrowLoop f) => CircuitF f a b -> f a b
 compileCircuitF CId              = id
 compileCircuitF (CArr _ fn)      = arr fn
+compileCircuitF (CWire op)       = arr (evalWireOp op)
 compileCircuitF (CPrim _ prim)   = prim
+compileCircuitF (CMoore _ prim)  = prim
 compileCircuitF (CSeq c1 c2)     = compileCircuitF c2 . compileCircuitF c1
 compileCircuitF (CFirst c)       = first (compileCircuitF c)
 compileCircuitF (CSecond c)      = second (compileCircuitF c)
@@ -217,7 +319,9 @@ compileCircuitF (CLoop _ body)   = loop (compileCircuitF body)
 compileAcyclicCircuitF :: ArrowChoice f => CircuitF f a b -> Maybe (f a b)
 compileAcyclicCircuitF CId             = Just id
 compileAcyclicCircuitF (CArr _ fn)     = Just (arr fn)
+compileAcyclicCircuitF (CWire op)      = Just (arr (evalWireOp op))
 compileAcyclicCircuitF (CPrim _ prim)  = Just prim
+compileAcyclicCircuitF (CMoore _ prim) = Just prim
 compileAcyclicCircuitF (CSeq c1 c2)    = (.) <$> compileAcyclicCircuitF c2 <*> compileAcyclicCircuitF c1
 compileAcyclicCircuitF (CFirst c)      = first <$> compileAcyclicCircuitF c
 compileAcyclicCircuitF (CSecond c)     = second <$> compileAcyclicCircuitF c
@@ -272,7 +376,9 @@ bumpDepth extraBranch extraLoop s = s
 circuitStats :: CircuitF f a b -> CircuitStats
 circuitStats CId              = CircuitStats 0 0 1 0 0 1
 circuitStats (CArr _ _)       = CircuitStats 0 1 0 0 0 1
+circuitStats (CWire _)        = CircuitStats 0 1 0 0 0 1
 circuitStats (CPrim _ _)      = CircuitStats 1 0 0 0 0 1
+circuitStats (CMoore _ _)     = CircuitStats 1 0 0 0 0 1
 circuitStats (CSeq c1 c2)     = combineStats 0 (circuitStats c1) (circuitStats c2)
 circuitStats (CFirst c)       = bumpDepth 0 0 (circuitStats c)
 circuitStats (CSecond c)      = bumpDepth 0 0 (circuitStats c)
@@ -284,14 +390,16 @@ circuitStats (CChoice c1 c2)  = combineStats 1 (circuitStats c1) (circuitStats c
 circuitStats (CFanin c1 c2)   = combineStats 1 (circuitStats c1) (circuitStats c2)
 circuitStats (CLoop _ body)   = bumpDepth 0 1 (circuitStats body)
 
--- | Extract all 'CPrim' component names in left-to-right structural order.
+-- | Extract all 'CPrim' and 'CMoore' component names in left-to-right structural order.
 componentNames :: CircuitF f a b -> [String]
 componentNames = flip go []
   where
     go :: CircuitF f x y -> [String] -> [String]
     go CId acc              = acc
     go (CArr _ _) acc       = acc
+    go (CWire _) acc        = acc
     go (CPrim name _) acc   = name : acc
+    go (CMoore name _) acc  = name : acc
     go (CSeq c1 c2) acc     = go c1 (go c2 acc)
     go (CFirst c) acc       = go c acc
     go (CSecond c) acc      = go c acc
@@ -377,8 +485,8 @@ allocKeyWith name = do
            then pickFree used (k + 1)
            else (candidate, k + 1)
 
--- | Assign globally unique, collision-free keys to every 'CPrim' node in
--- left-to-right structural order (matching 'componentNames').
+-- | Assign globally unique, collision-free keys to every 'CPrim' and 'CMoore'
+-- node in left-to-right structural order (matching 'componentNames').
 --
 -- Raw names occurring exactly once keep their literal name. Duplicate raw
 -- names are disambiguated with @\"#1\"@, @\"#2\"@, ... while skipping any
@@ -432,19 +540,21 @@ fanoutSchemaNodes SEmpty SEmpty = SEmpty
 fanoutSchemaNodes s1 s2         = SFanout s1 s2
 
 buildSchema :: CircuitF f x y -> State KeyAlloc SchemaNode
-buildSchema CId               = pure SEmpty
-buildSchema (CArr _ _)        = pure SEmpty
-buildSchema (CPrim rawName _) = SPrim <$> allocKeyWith rawName
-buildSchema (CSeq c1 c2)      = seqSchemaNodes <$> buildSchema c1 <*> buildSchema c2
-buildSchema (CFirst c)        = firstSchemaNode <$> buildSchema c
-buildSchema (CSecond c)       = secondSchemaNode <$> buildSchema c
-buildSchema (CPar c1 c2)      = parSchemaNodes <$> buildSchema c1 <*> buildSchema c2
-buildSchema (CFanout c1 c2)   = fanoutSchemaNodes <$> buildSchema c1 <*> buildSchema c2
-buildSchema (CLeft c)         = SLeft <$> buildSchema c
-buildSchema (CRight c)        = SRight <$> buildSchema c
-buildSchema (CChoice c1 c2)   = SChoice <$> buildSchema c1 <*> buildSchema c2
-buildSchema (CFanin c1 c2)    = SFanin <$> buildSchema c1 <*> buildSchema c2
-buildSchema (CLoop name body) = SLoop name <$> buildSchema body
+buildSchema CId                = pure SEmpty
+buildSchema (CArr _ _)         = pure SEmpty
+buildSchema (CWire _)          = pure SEmpty
+buildSchema (CPrim rawName _)  = SPrim <$> allocKeyWith rawName
+buildSchema (CMoore rawName _) = SPrim <$> allocKeyWith rawName
+buildSchema (CSeq c1 c2)       = seqSchemaNodes <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CFirst c)         = firstSchemaNode <$> buildSchema c
+buildSchema (CSecond c)        = secondSchemaNode <$> buildSchema c
+buildSchema (CPar c1 c2)       = parSchemaNodes <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CFanout c1 c2)    = fanoutSchemaNodes <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CLeft c)          = SLeft <$> buildSchema c
+buildSchema (CRight c)         = SRight <$> buildSchema c
+buildSchema (CChoice c1 c2)    = SChoice <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CFanin c1 c2)     = SFanin <$> buildSchema c1 <*> buildSchema c2
+buildSchema (CLoop name body)  = SLoop name <$> buildSchema body
 
 fnvOffsetBasis64 :: Word64
 fnvOffsetBasis64 = 0xcbf29ce484222325
@@ -496,8 +606,8 @@ formatHex64 w =
 -- | Compute a deterministic 16-character lowercase hex FNV-1a 64-bit hash of
 -- a circuit's canonical stateful topology.
 --
--- Pure wrappers ('CId', 'CArr'), empty @first@/@second@, and associative
--- 'CSeq' groupings are normalized away so pure refactors (such as
+-- Pure wrappers ('CId', 'CArr', 'CWire'), empty @first@/@second@, and
+-- associative 'CSeq' groupings are normalized away so pure refactors (such as
 -- @m >>> arr f@ vs @fmap f m@) yield identical schema hashes, while stateful
 -- combinator slots, branch structure, loop names, and disambiguated component
 -- keys remain hash-significant.
@@ -513,7 +623,9 @@ collectSnapValues = flip go []
     go :: SnapCircuit m x y -> [Value] -> [Value]
     go CId acc              = acc
     go (CArr _ _) acc       = acc
+    go (CWire _) acc        = acc
     go (CPrim _ prim) acc   = checkpointValue prim : acc
+    go (CMoore _ prim) acc  = checkpointValue prim : acc
     go (CSeq c1 c2) acc     = go c1 (go c2 acc)
     go (CFirst c) acc       = go c acc
     go (CSecond c) acc      = go c acc
@@ -549,9 +661,9 @@ validateSnapshot expectedHash expectedKeys snap
     missing       = Set.difference expectedSet actualSet
     extra         = Set.difference actualSet expectedSet
 
--- | Snapshot all 'CPrim' states in a 'SnapCircuit' into a versioned,
--- schema-hashed, component-keyed 'CircuitSnapshot' (omitting stateless 'CId'
--- and 'CArr' nodes).
+-- | Snapshot all 'CPrim' and 'CMoore' states in a 'SnapCircuit' into a
+-- versioned, schema-hashed, component-keyed 'CircuitSnapshot' (omitting
+-- stateless 'CId', 'CArr', and 'CWire' nodes).
 snapshotSnapCircuit :: SnapCircuit m a b -> CircuitSnapshot
 snapshotSnapCircuit circuit =
   let keys   = componentKeys circuit
@@ -567,7 +679,7 @@ checkpointSnapCircuitJSON :: SnapCircuit m a b -> BL.ByteString
 checkpointSnapCircuitJSON = Aeson.encode . snapshotSnapCircuit
 
 -- | Strictly validate a 'CircuitSnapshot' and restore its component states into
--- a matching 'SnapCircuit' AST, preserving original raw node names.
+-- a matching 'SnapCircuit' AST, preserving original raw node names and Moore tags.
 restoreSnapCircuitFrom :: CircuitSnapshot -> SnapCircuit m a b -> Either String (SnapCircuit m a b)
 restoreSnapCircuitFrom snap circuit = do
   let expectedHash = circuitSchemaHash circuit
@@ -578,6 +690,7 @@ restoreSnapCircuitFrom snap circuit = do
     go :: Map String Value -> SnapCircuit n x y -> StateT KeyAlloc (Either String) (SnapCircuit n x y)
     go _ CId = pure CId
     go _ (CArr lbl fn) = pure (CArr lbl fn)
+    go _ (CWire op) = pure (CWire op)
     go entries (CPrim rawName prim) = do
       key <- allocKeyWith rawName
       case Map.lookup key entries of
@@ -585,6 +698,13 @@ restoreSnapCircuitFrom snap circuit = do
         Just val -> case restoreValue val prim of
           Left err    -> StateT $ \_ -> Left ("Component '" ++ key ++ "': " ++ err)
           Right prim' -> pure (CPrim rawName prim')
+    go entries (CMoore rawName prim) = do
+      key <- allocKeyWith rawName
+      case Map.lookup key entries of
+        Nothing  -> StateT $ \_ -> Left ("Missing snapshot entry for component '" ++ key ++ "'")
+        Just val -> case restoreValue val prim of
+          Left err    -> StateT $ \_ -> Left ("Component '" ++ key ++ "': " ++ err)
+          Right prim' -> pure (CMoore rawName prim')
     go entries (CSeq c1 c2)      = CSeq <$> go entries c1 <*> go entries c2
     go entries (CFirst c)        = CFirst <$> go entries c
     go entries (CSecond c)       = CSecond <$> go entries c
@@ -622,6 +742,18 @@ strictPair' :: a -> b -> (a, b)
 strictPair' !a !b = (a, b)
 {-# INLINE strictPair' #-}
 
+lazyFirstFn :: (a -> b) -> (a, c) -> (b, c)
+lazyFirstFn f ~(a, c) = (f a, c)
+{-# INLINE lazyFirstFn #-}
+
+lazySecondFn :: (a -> b) -> (c, a) -> (c, b)
+lazySecondFn f ~(c, a) = (c, f a)
+{-# INLINE lazySecondFn #-}
+
+lazyParFn :: (a -> b) -> (c -> d) -> (a, c) -> (b, d)
+lazyParFn f g ~(a, c) = (f a, g c)
+{-# INLINE lazyParFn #-}
+
 statelessNamed :: PSM m () x y -> NamedSnapPSM m x y
 statelessNamed psm = NamedSnapPSM
   { nsSchemaHash = ""
@@ -649,6 +781,22 @@ pairNamed e1 d1 e2 d2 psm = NamedSnapPSM
   , nsMachine    = psm
   }
 
+compilePrimNamed :: String -> SnapPSM m x y -> State KeyAlloc (NamedSnapPSM m x y)
+compilePrimNamed rawName (SnapPSM psm) = do
+  key <- allocKeyWith rawName
+  pure NamedSnapPSM
+    { nsSchemaHash = ""
+    , nsKeys       = [key]
+    , nsEncode     = \s -> Map.singleton key (Aeson.toJSON s)
+    , nsDecode     = \entries ->
+        case Map.lookup key entries of
+          Nothing  -> Left ("Missing snapshot entry for component '" ++ key ++ "'")
+          Just val -> case Aeson.fromJSON val of
+            Aeson.Error err -> Left ("Component '" ++ key ++ "': " ++ err)
+            Aeson.Success s -> Right s
+    , nsMachine    = psm
+    }
+
 -- | Compile a 'SnapCircuit' into a fast, runtime-steppable 'NamedSnapPSM'
 -- carrying its canonical schema hash and collision-free component keys.
 compileNamedSnapCircuit :: MonadFix m => SnapCircuit m a b -> NamedSnapPSM m a b
@@ -662,20 +810,9 @@ compileNamedSnapCircuit circuit =
     compileNode :: MonadFix n => SnapCircuit n x y -> State KeyAlloc (NamedSnapPSM n x y)
     compileNode CId = pure (statelessNamed idPSM)
     compileNode (CArr _ fn) = pure (statelessNamed (arrPSM fn))
-    compileNode (CPrim rawName (SnapPSM psm)) = do
-      key <- allocKeyWith rawName
-      pure NamedSnapPSM
-        { nsSchemaHash = ""
-        , nsKeys       = [key]
-        , nsEncode     = \s -> Map.singleton key (Aeson.toJSON s)
-        , nsDecode     = \entries ->
-            case Map.lookup key entries of
-              Nothing  -> Left ("Missing snapshot entry for component '" ++ key ++ "'")
-              Just val -> case Aeson.fromJSON val of
-                Aeson.Error err -> Left ("Component '" ++ key ++ "': " ++ err)
-                Aeson.Success s -> Right s
-        , nsMachine    = psm
-        }
+    compileNode (CWire op) = pure (statelessNamed (arrPSM (evalWireOp op)))
+    compileNode (CPrim rawName prim) = compilePrimNamed rawName prim
+    compileNode (CMoore rawName prim) = compilePrimNamed rawName prim
     compileNode (CSeq c1 c2) = do
       n1 <- compileNode c1
       n2 <- compileNode c2
@@ -726,6 +863,127 @@ compileNamedSnapCircuit circuit =
       n <- compileNode body
       pure $ case n of
         NamedSnapPSM _ _ e d m -> NamedSnapPSM "" [] e d (loopPSM m)
+{-# INLINABLE compileNamedSnapCircuit #-}
+{-# SPECIALIZE compileNamedSnapCircuit :: SnapCircuit Identity a b -> NamedSnapPSM Identity a b #-}
+
+data CompactCompiled m a b
+  = CompactPure !(a -> b)
+  | CompactStateful !(NamedSnapPSM m a b)
+
+-- | Compile a 'SnapCircuit' into a compact 'NamedSnapPSM' that fuses all pure
+-- 'CId'/'CArr'/'CWire' subgraphs via 'lmapPSM'/'rmapPSM' without allocating
+-- @()@ state-tuple wrappers or intermediate monadic binds.
+--
+-- Produces the exact same outputs, 'namedSchemaHash', 'namedComponentKeys',
+-- and 'CircuitSnapshot' JSON as 'compileNamedSnapCircuit'.
+compileCompactNamedSnapCircuit :: MonadFix m => SnapCircuit m a b -> NamedSnapPSM m a b
+compileCompactNamedSnapCircuit circuit =
+  let expectedHash = circuitSchemaHash circuit
+      expectedKeys = componentKeys circuit
+  in case evalState (compileCompact circuit) (initKeyAlloc circuit) of
+       CompactPure fn ->
+         NamedSnapPSM expectedHash expectedKeys (const Map.empty) (const (Right ())) (arrPSM fn)
+       CompactStateful (NamedSnapPSM _ _ enc dec psm) ->
+         NamedSnapPSM expectedHash expectedKeys enc dec psm
+  where
+    compileCompact :: MonadFix n => SnapCircuit n x y -> State KeyAlloc (CompactCompiled n x y)
+    compileCompact CId = pure (CompactPure id)
+    compileCompact (CArr _ fn) = pure (CompactPure fn)
+    compileCompact (CWire op) = pure (CompactPure (evalWireOp op))
+    compileCompact (CPrim rawName prim) = CompactStateful <$> compilePrimNamed rawName prim
+    compileCompact (CMoore rawName prim) = CompactStateful <$> compilePrimNamed rawName prim
+    compileCompact (CSeq c1 c2) = do
+      n1 <- compileCompact c1
+      n2 <- compileCompact c2
+      pure $ case (n1, n2) of
+        (CompactPure f, CompactPure g) ->
+          CompactPure (g . f)
+        (CompactPure f, CompactStateful (NamedSnapPSM _ _ e d m)) ->
+          CompactStateful (NamedSnapPSM "" [] e d (lmapPSM f m))
+        (CompactStateful (NamedSnapPSM _ _ e d m), CompactPure g) ->
+          CompactStateful (NamedSnapPSM "" [] e d (rmapPSM g m))
+        (CompactStateful (NamedSnapPSM _ _ e1 d1 m1), CompactStateful (NamedSnapPSM _ _ e2 d2 m2)) ->
+          CompactStateful (pairNamed e1 d1 e2 d2 (m1 >>>> m2))
+    compileCompact (CFirst c) = do
+      n <- compileCompact c
+      pure $ case n of
+        CompactPure f -> CompactPure (lazyFirstFn f)
+        CompactStateful (NamedSnapPSM _ _ e d m) ->
+          CompactStateful (NamedSnapPSM "" [] e d (firstPSM m))
+    compileCompact (CSecond c) = do
+      n <- compileCompact c
+      pure $ case n of
+        CompactPure f -> CompactPure (lazySecondFn f)
+        CompactStateful (NamedSnapPSM _ _ e d m) ->
+          CompactStateful (NamedSnapPSM "" [] e d (secondPSM m))
+    compileCompact (CPar c1 c2) = do
+      n1 <- compileCompact c1
+      n2 <- compileCompact c2
+      pure $ case (n1, n2) of
+        (CompactPure f, CompactPure g) ->
+          CompactPure (lazyParFn f g)
+        (CompactPure f, CompactStateful (NamedSnapPSM _ _ e d m)) ->
+          CompactStateful (NamedSnapPSM "" [] e d (lmapPSM (lazyFirstFn f) (secondPSM m)))
+        (CompactStateful (NamedSnapPSM _ _ e d m), CompactPure g) ->
+          CompactStateful (NamedSnapPSM "" [] e d (rmapPSM (lazySecondFn g) (firstPSM m)))
+        (CompactStateful (NamedSnapPSM _ _ e1 d1 m1), CompactStateful (NamedSnapPSM _ _ e2 d2 m2)) ->
+          CompactStateful (pairNamed e1 d1 e2 d2 (productPSM m1 m2))
+    compileCompact (CFanout c1 c2) = do
+      n1 <- compileCompact c1
+      n2 <- compileCompact c2
+      pure $ case (n1, n2) of
+        (CompactPure f, CompactPure g) ->
+          CompactPure (\a -> (f a, g a))
+        (CompactPure f, CompactStateful (NamedSnapPSM _ _ e d m)) ->
+          CompactStateful (NamedSnapPSM "" [] e d (lmapPSM (\a -> (f a, a)) (secondPSM m)))
+        (CompactStateful (NamedSnapPSM _ _ e d m), CompactPure g) ->
+          CompactStateful (NamedSnapPSM "" [] e d (lmapPSM (\a -> (a, g a)) (firstPSM m)))
+        (CompactStateful (NamedSnapPSM _ _ e1 d1 m1), CompactStateful (NamedSnapPSM _ _ e2 d2 m2)) ->
+          CompactStateful (pairNamed e1 d1 e2 d2 (fanoutPSM m1 m2))
+    compileCompact (CLeft c) = do
+      n <- compileCompact c
+      pure $ case n of
+        CompactPure f -> CompactPure (left f)
+        CompactStateful (NamedSnapPSM _ _ e d m) ->
+          CompactStateful (NamedSnapPSM "" [] e d (leftPSM m))
+    compileCompact (CRight c) = do
+      n <- compileCompact c
+      pure $ case n of
+        CompactPure f -> CompactPure (right f)
+        CompactStateful (NamedSnapPSM _ _ e d m) ->
+          CompactStateful (NamedSnapPSM "" [] e d (rightPSM m))
+    compileCompact (CChoice c1 c2) = do
+      n1 <- compileCompact c1
+      n2 <- compileCompact c2
+      pure $ case (n1, n2) of
+        (CompactPure f, CompactPure g) ->
+          CompactPure (f +++ g)
+        (CompactPure f, CompactStateful (NamedSnapPSM _ _ e d m)) ->
+          CompactStateful (NamedSnapPSM "" [] e d (lmapPSM (left f) (rightPSM m)))
+        (CompactStateful (NamedSnapPSM _ _ e d m), CompactPure g) ->
+          CompactStateful (NamedSnapPSM "" [] e d (rmapPSM (right g) (leftPSM m)))
+        (CompactStateful (NamedSnapPSM _ _ e1 d1 m1), CompactStateful (NamedSnapPSM _ _ e2 d2 m2)) ->
+          CompactStateful (pairNamed e1 d1 e2 d2 (sumPSM m1 m2))
+    compileCompact (CFanin c1 c2) = do
+      n1 <- compileCompact c1
+      n2 <- compileCompact c2
+      pure $ case (n1, n2) of
+        (CompactPure f, CompactPure g) ->
+          CompactPure (f ||| g)
+        (CompactPure f, CompactStateful (NamedSnapPSM _ _ e d m)) ->
+          CompactStateful (NamedSnapPSM "" [] e d (rmapPSM (either f id) (rightPSM m)))
+        (CompactStateful (NamedSnapPSM _ _ e d m), CompactPure g) ->
+          CompactStateful (NamedSnapPSM "" [] e d (rmapPSM (either id g) (leftPSM m)))
+        (CompactStateful (NamedSnapPSM _ _ e1 d1 m1), CompactStateful (NamedSnapPSM _ _ e2 d2 m2)) ->
+          CompactStateful (pairNamed e1 d1 e2 d2 (faninPSM m1 m2))
+    compileCompact (CLoop _ body) = do
+      n <- compileCompact body
+      pure $ case n of
+        CompactPure f -> CompactPure (loop f)
+        CompactStateful (NamedSnapPSM _ _ e d m) ->
+          CompactStateful (NamedSnapPSM "" [] e d (loopPSM m))
+{-# INLINABLE compileCompactNamedSnapCircuit #-}
+{-# SPECIALIZE compileCompactNamedSnapCircuit :: SnapCircuit Identity a b -> NamedSnapPSM Identity a b #-}
 
 -- | Return the canonical stateful schema hash of a compiled 'NamedSnapPSM'.
 namedSchemaHash :: NamedSnapPSM m a b -> String
@@ -793,150 +1051,192 @@ restoreNamedJSON bs machine =
   Aeson.eitherDecode bs >>= (`restoreNamedSnapshot` machine)
 
 --------------------------------------------------------------------------------
--- Internal Netlist Lowering for Mermaid & Graphviz DOT
+-- Netlist Extraction & Topology Lowering
 --------------------------------------------------------------------------------
 
-data NodeKind
-  = PrimNode
-  | PureNode
-  | JunctionNode
-  | LoopNode
+-- | Structural category of a lowered netlist node.
+data NetNodeKind
+  = PrimNode     -- ^ Stateful Mealy primitive ('CPrim')
+  | MooreNode    -- ^ Strictly causal Moore/delay register ('CMoore')
+  | PureNode     -- ^ Stateless pure transformation ('CArr' / 'CWire')
+  | JunctionNode -- ^ Structural split, pair, fanout, choice, or merge
+  | LoopNode     -- ^ Feedback loop entry or exit boundary ('CLoop')
   deriving (Eq, Show)
 
-data GNode = GNode !String !NodeKind !String
+-- | A node in the lowered netlist graph of a 'CircuitF' AST.
+--
+-- For 'PrimNode' and 'MooreNode', 'nnComponentKey' contains the exact
+-- collision-free key matching 'componentKeys' and 'CircuitSnapshot'.
+data NetNode = NetNode
+  { nnId           :: !String
+  , nnKind         :: !NetNodeKind
+  , nnLabel        :: !String
+  , nnComponentKey :: !(Maybe String)
+  } deriving (Eq, Show)
 
-data EdgeStyle
+-- | Visual / semantic edge style in a lowered netlist.
+data NetEdgeStyle
   = SolidEdge
   | ChoiceEdge
   | FeedbackEdge
   deriving (Eq, Show)
 
-data GEdge = GEdge !String !String !EdgeStyle !(Maybe String)
+-- | A directed edge in the lowered netlist graph.
+data NetEdge = NetEdge
+  { neFrom  :: !String
+  , neTo    :: !String
+  , neStyle :: !NetEdgeStyle
+  , neLabel :: !(Maybe String)
+  } deriving (Eq, Show)
 
-data Wire = Wire !String !EdgeStyle !(Maybe String)
+data Wire = Wire !String !NetEdgeStyle !(Maybe String)
 
 wirePort :: Wire -> String
 wirePort (Wire p _ _) = p
 
 data GraphBuilder = GraphBuilder
-  { gbNextId :: !Int
-  , gbNodes  :: ![GNode]
-  , gbEdges  :: ![GEdge]
+  { gbNextId   :: !Int
+  , gbNodes    :: ![NetNode]
+  , gbEdges    :: ![NetEdge]
+  , gbKeyAlloc :: !KeyAlloc
   }
 
-allocNode :: NodeKind -> String -> State GraphBuilder String
-allocNode kind lbl = do
+allocNode :: NetNodeKind -> String -> Maybe String -> State GraphBuilder String
+allocNode kind lbl mKey = do
   gb <- get
   let !k   = gbNextId gb
       !nid = "n" ++ show k
-      !nd  = GNode nid kind lbl
+      !nd  = NetNode nid kind lbl mKey
   modify' $ \s -> s
     { gbNextId = k + 1
     , gbNodes  = nd : gbNodes s
     }
   pure nid
 
+allocComponentKeyInNet :: String -> State GraphBuilder String
+allocComponentKeyInNet rawName = do
+  gb <- get
+  let (key, ka') = runIdentity (runStateT (allocKeyWith rawName) (gbKeyAlloc gb))
+  put gb { gbKeyAlloc = ka' }
+  pure key
+
 emitEdge :: Wire -> String -> Maybe String -> State GraphBuilder ()
 emitEdge (Wire src st mLbl) dst fallbackLbl =
   let chosenLbl = case mLbl of
         Just _  -> mLbl
         Nothing -> fallbackLbl
-      !edge = GEdge src dst st chosenLbl
+      !edge = NetEdge src dst st chosenLbl
   in modify' $ \s -> s { gbEdges = edge : gbEdges s }
 
 lowerNet :: CircuitF f a b -> Wire -> State GraphBuilder Wire
 lowerNet CId inWire = pure inWire
 lowerNet (CArr lbl _) inWire = do
-  nid <- allocNode PureNode lbl
+  nid <- allocNode PureNode lbl Nothing
+  emitEdge inWire nid Nothing
+  pure (Wire nid SolidEdge Nothing)
+lowerNet (CWire op) inWire = do
+  nid <- allocNode PureNode (wireOpLabel op) Nothing
   emitEdge inWire nid Nothing
   pure (Wire nid SolidEdge Nothing)
 lowerNet (CPrim name _) inWire = do
-  nid <- allocNode PrimNode name
+  key <- allocComponentKeyInNet name
+  nid <- allocNode PrimNode name (Just key)
+  emitEdge inWire nid Nothing
+  pure (Wire nid SolidEdge Nothing)
+lowerNet (CMoore name _) inWire = do
+  key <- allocComponentKeyInNet name
+  nid <- allocNode MooreNode name (Just key)
   emitEdge inWire nid Nothing
   pure (Wire nid SolidEdge Nothing)
 lowerNet (CSeq c1 c2) inWire = do
   midWire <- lowerNet c1 inWire
   lowerNet c2 midWire
 lowerNet (CFirst c) inWire = do
-  splitId <- allocNode JunctionNode "split"
+  splitId <- allocNode JunctionNode "split" Nothing
   emitEdge inWire splitId Nothing
   w1 <- lowerNet c (Wire splitId SolidEdge (Just "fst"))
-  joinId <- allocNode JunctionNode "pair"
+  joinId <- allocNode JunctionNode "pair" Nothing
   emitEdge w1 joinId (Just "fst")
   emitEdge (Wire splitId SolidEdge (Just "snd (pass)")) joinId Nothing
   pure (Wire joinId SolidEdge Nothing)
 lowerNet (CSecond c) inWire = do
-  splitId <- allocNode JunctionNode "split"
+  splitId <- allocNode JunctionNode "split" Nothing
   emitEdge inWire splitId Nothing
   w2 <- lowerNet c (Wire splitId SolidEdge (Just "snd"))
-  joinId <- allocNode JunctionNode "pair"
+  joinId <- allocNode JunctionNode "pair" Nothing
   emitEdge (Wire splitId SolidEdge (Just "fst (pass)")) joinId Nothing
   emitEdge w2 joinId (Just "snd")
   pure (Wire joinId SolidEdge Nothing)
 lowerNet (CPar c1 c2) inWire = do
-  splitId <- allocNode JunctionNode "split"
+  splitId <- allocNode JunctionNode "split" Nothing
   emitEdge inWire splitId Nothing
   w1 <- lowerNet c1 (Wire splitId SolidEdge (Just "fst"))
   w2 <- lowerNet c2 (Wire splitId SolidEdge (Just "snd"))
-  joinId <- allocNode JunctionNode "pair"
+  joinId <- allocNode JunctionNode "pair" Nothing
   emitEdge w1 joinId (Just "fst")
   emitEdge w2 joinId (Just "snd")
   pure (Wire joinId SolidEdge Nothing)
 lowerNet (CFanout c1 c2) inWire = do
-  forkId <- allocNode JunctionNode "fanout"
+  forkId <- allocNode JunctionNode "fanout" Nothing
   emitEdge inWire forkId Nothing
   w1 <- lowerNet c1 (Wire forkId SolidEdge (Just "1"))
   w2 <- lowerNet c2 (Wire forkId SolidEdge (Just "2"))
-  joinId <- allocNode JunctionNode "pair"
+  joinId <- allocNode JunctionNode "pair" Nothing
   emitEdge w1 joinId (Just "1")
   emitEdge w2 joinId (Just "2")
   pure (Wire joinId SolidEdge Nothing)
 lowerNet (CLeft c) inWire = do
-  brId <- allocNode JunctionNode "either"
+  brId <- allocNode JunctionNode "either" Nothing
   emitEdge inWire brId Nothing
   wL <- lowerNet c (Wire brId ChoiceEdge (Just "Left"))
-  mgId <- allocNode JunctionNode "merge"
+  mgId <- allocNode JunctionNode "merge" Nothing
   emitEdge wL mgId (Just "Left")
   emitEdge (Wire brId ChoiceEdge (Just "Right (pass)")) mgId Nothing
   pure (Wire mgId SolidEdge Nothing)
 lowerNet (CRight c) inWire = do
-  brId <- allocNode JunctionNode "either"
+  brId <- allocNode JunctionNode "either" Nothing
   emitEdge inWire brId Nothing
   wR <- lowerNet c (Wire brId ChoiceEdge (Just "Right"))
-  mgId <- allocNode JunctionNode "merge"
+  mgId <- allocNode JunctionNode "merge" Nothing
   emitEdge (Wire brId ChoiceEdge (Just "Left (pass)")) mgId Nothing
   emitEdge wR mgId (Just "Right")
   pure (Wire mgId SolidEdge Nothing)
 lowerNet (CChoice c1 c2) inWire = do
-  brId <- allocNode JunctionNode "either"
+  brId <- allocNode JunctionNode "either" Nothing
   emitEdge inWire brId Nothing
   wL <- lowerNet c1 (Wire brId ChoiceEdge (Just "Left"))
   wR <- lowerNet c2 (Wire brId ChoiceEdge (Just "Right"))
-  mgId <- allocNode JunctionNode "merge"
+  mgId <- allocNode JunctionNode "merge" Nothing
   emitEdge wL mgId (Just "Left")
   emitEdge wR mgId (Just "Right")
   pure (Wire mgId SolidEdge Nothing)
 lowerNet (CFanin c1 c2) inWire = do
-  brId <- allocNode JunctionNode "fanin"
+  brId <- allocNode JunctionNode "fanin" Nothing
   emitEdge inWire brId Nothing
   wL <- lowerNet c1 (Wire brId ChoiceEdge (Just "Left"))
   wR <- lowerNet c2 (Wire brId ChoiceEdge (Just "Right"))
-  mgId <- allocNode JunctionNode "merge"
+  mgId <- allocNode JunctionNode "merge" Nothing
   emitEdge wL mgId (Just "Left")
   emitEdge wR mgId (Just "Right")
   pure (Wire mgId SolidEdge Nothing)
 lowerNet (CLoop name body) inWire = do
-  loopIn <- allocNode LoopNode ("loop: " ++ name)
+  loopIn <- allocNode LoopNode ("loop: " ++ name) Nothing
   emitEdge inWire loopIn Nothing
   wBody <- lowerNet body (Wire loopIn SolidEdge Nothing)
-  loopOut <- allocNode LoopNode ("exit: " ++ name)
+  loopOut <- allocNode LoopNode ("exit: " ++ name) Nothing
   emitEdge wBody loopOut (Just "out")
   emitEdge (Wire (wirePort wBody) FeedbackEdge (Just "feedback")) loopIn Nothing
   pure (Wire loopOut SolidEdge Nothing)
 
-buildNetlist :: CircuitF f a b -> ([GNode], [GEdge])
-buildNetlist circuit =
-  let initBuilder = GraphBuilder 1 [] []
+-- | Lower a 'CircuitF' AST into a structured netlist of 'NetNode's and
+-- 'NetEdge's (excluding the implicit @\"in\"@ and @\"out\"@ terminal ports,
+-- which edges connect to).
+--
+-- Stateful nodes ('PrimNode' and 'MooreNode') carry their exact disambiguated
+-- 'nnComponentKey' matching 'componentKeys' and 'CircuitSnapshot'.
+extractNetlist :: CircuitF f a b -> ([NetNode], [NetEdge])
+extractNetlist circuit =
+  let initBuilder = GraphBuilder 1 [] [] (initKeyAlloc circuit)
       finalBuilder = execState
         (do outWire <- lowerNet circuit (Wire "in" SolidEdge Nothing)
             emitEdge outWire "out" Nothing)
@@ -959,7 +1259,7 @@ sanitizeQuote = concatMap escapeChar
 -- quoted labels and dashed choice/feedback edges.
 renderMermaid :: CircuitF f a b -> String
 renderMermaid circuit =
-  let (nodes, edges) = buildNetlist circuit
+  let (nodes, edges) = extractNetlist circuit
       header =
         [ "flowchart LR"
         , "  in([\"in\"])"
@@ -969,10 +1269,12 @@ renderMermaid circuit =
       edgeLines = map formatMermaidEdge edges
   in unlines (header ++ nodeLines ++ edgeLines)
   where
-    formatMermaidNode (GNode nid _ lbl) =
+    formatMermaidNode (NetNode nid MooreNode lbl _) =
+      "  " ++ nid ++ "[[\"" ++ sanitizeQuote lbl ++ "\"]]"
+    formatMermaidNode (NetNode nid _ lbl _) =
       "  " ++ nid ++ "[\"" ++ sanitizeQuote lbl ++ "\"]"
 
-    formatMermaidEdge (GEdge src dst style mLbl) =
+    formatMermaidEdge (NetEdge src dst style mLbl) =
       let arrow = case style of
             SolidEdge    -> "-->"
             ChoiceEdge   -> "-.->"
@@ -985,7 +1287,7 @@ renderMermaid circuit =
 -- | Render a 'CircuitF' topology as a Graphviz DOT @digraph AFSM@.
 renderDot :: CircuitF f a b -> String
 renderDot circuit =
-  let (nodes, edges) = buildNetlist circuit
+  let (nodes, edges) = extractNetlist circuit
       header =
         [ "digraph AFSM {"
         , "  rankdir=LR;"
@@ -996,15 +1298,16 @@ renderDot circuit =
       edgeLines = map formatDotEdge edges
   in unlines (header ++ nodeLines ++ edgeLines ++ ["}"])
   where
-    formatDotNode (GNode nid kind lbl) =
+    formatDotNode (NetNode nid kind lbl _) =
       let shapeAttr = case kind of
             PrimNode     -> "shape=box, style=bold"
+            MooreNode    -> "shape=box, peripheries=2, style=bold"
             PureNode     -> "shape=box, style=rounded"
             JunctionNode -> "shape=diamond"
             LoopNode     -> "shape=hexagon"
       in "  " ++ nid ++ " [label=\"" ++ sanitizeQuote lbl ++ "\", " ++ shapeAttr ++ "];"
 
-    formatDotEdge (GEdge src dst style mLbl) =
+    formatDotEdge (NetEdge src dst style mLbl) =
       let attrs = case (style, mLbl) of
             (SolidEdge, Nothing)    -> ""
             (SolidEdge, Just l)     -> " [label=\"" ++ sanitizeQuote l ++ "\"]"
@@ -1027,9 +1330,15 @@ renderASCII circuit =
       ["(id)"]
     asciiCircuit (CArr lbl _) =
       ["(" ++ lbl ++ ")"]
+    asciiCircuit (CWire op) =
+      ["(" ++ wireOpLabel op ++ ")"]
     asciiCircuit (CPrim name _) =
       let inner = "[ " ++ name ++ " ]"
           bar   = "+" ++ replicate (length inner) '-' ++ "+"
+      in [bar, "|" ++ inner ++ "|", bar]
+    asciiCircuit (CMoore name _) =
+      let inner = "[ " ++ name ++ " (Moore) ]"
+          bar   = "+" ++ replicate (length inner) '=' ++ "+"
       in [bar, "|" ++ inner ++ "|", bar]
     asciiCircuit (CSeq c1 c2) =
       asciiCircuit c1 ++ ["  |", "  v"] ++ asciiCircuit c2

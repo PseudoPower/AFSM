@@ -1,13 +1,19 @@
 cabal-version:       2.4
 name:                AFSM
-version:             0.2.1.0
+version:             0.3.0.0
 synopsis:            Arrowized functional state machines
 description:
   Arrowized functional state machines.
-  AFSM v0.2 provides closure-free parameterized monadic Mealy machines (@AFSM.Para@),
+  AFSM v0.3 provides closure-free parameterized monadic Mealy machines (@AFSM.Para@),
   overloaded 3-character @ParaArrow@ operators (@AFSM.Para.Arrow@),
   whole-network JSON/Binary state persistence and time-travel (@AFSM.Snapshot@),
-  typed GADT circuit reification with Mermaid/DOT/ASCII rendering (@AFSM.Circuit@),
+  typed GADT circuit reification with schema-hashed named checkpoints and Mermaid/DOT/ASCII rendering (@AFSM.Circuit@),
+  static tropical-semiring feedback causality verification (@AFSM.Circuit.Causality@),
+  schema-preserving circuit optimization and compact compilation (@AFSM.Circuit.Optimize@),
+  bounded BFS formal model checking with minimal counterexamples (@AFSM.Verify@),
+  invertible component-level diffs and atomic schema hot migration (@AFSM.Migrate@),
+  delta-compressed counterfactual trace recording (@AFSM.Trace@),
+  offline single-file interactive SVG time-travel debugging (@AFSM.Debug.HTML@),
   backpressured & multi-rate concurrent signal pipelines (@AFSM.Concurrent@),
   and full backwards compatibility with 2016 @Control.AFSM@ / @Data.AFSM@ (@AFSM.Compat@).
 homepage:            https://github.com/PseudoPower/AFSM
@@ -33,6 +39,7 @@ extra-doc-files:
   docs/notes.md
 
 extra-source-files:
+  bench/Bench.hs
   examples/SM/Clock.hs
   examples/SM/Elevator.hs
   examples/SM/HelloWorld.hs
@@ -44,9 +51,10 @@ extra-source-files:
   examples/SF/loop.hs
   examples/SFM/Elevator.hs
   examples/V2/Demo.hs
+  examples/V3/Showcase.hs
 
 flag examples
-  description: Build CLI example executables (afsm-v2-demo, afsm-rpn, afsm-sf-rpn, afsm-sfm-elevator)
+  description: Build CLI example executables (afsm-v2-demo, afsm-v3-showcase, afsm-rpn, afsm-sf-rpn, afsm-sfm-elevator)
   default:     False
   manual:      True
 
@@ -67,6 +75,12 @@ library
     AFSM.Para.Arrow
     AFSM.Snapshot
     AFSM.Circuit
+    AFSM.Circuit.Causality
+    AFSM.Circuit.Optimize
+    AFSM.Verify
+    AFSM.Migrate
+    AFSM.Trace
+    AFSM.Debug.HTML
     AFSM.Concurrent
     AFSM.Compat
     Control.AFSM
@@ -132,6 +146,19 @@ executable afsm-v2-demo
     bytestring >= 0.11 && < 0.13
   ghc-options:         -threaded
 
+executable afsm-v3-showcase
+  import:              warnings
+  if !flag(examples)
+    buildable: False
+  main-is:             Showcase.hs
+  hs-source-dirs:      examples/V3
+  build-depends:
+    base       >= 4.16  && < 5,
+    AFSM,
+    aeson      >= 2.0   && < 2.4,
+    containers >= 0.6.5 && < 0.9
+  ghc-options:         -threaded
+
 executable afsm-rpn
   import:              warnings
   if !flag(examples)
@@ -181,6 +208,17 @@ executable afsm-clock
     time     >= 1.11 && < 1.17
   ghc-options:         -threaded
 
+benchmark afsm-bench
+  import:              warnings
+  type:                exitcode-stdio-1.0
+  main-is:             Bench.hs
+  hs-source-dirs:      bench
+  build-depends:
+    base    >= 4.16  && < 5,
+    AFSM,
+    deepseq >= 1.4.6 && < 1.6
+  ghc-options:         -rtsopts
+
 test-suite afsm-legacy-tests
   import:              warnings
   type:                exitcode-stdio-1.0
@@ -199,7 +237,9 @@ test-suite afsm-v2-tests
   import:              warnings
   type:                exitcode-stdio-1.0
   main-is:             V2Spec.hs
-  other-modules:       ParaArrowSpec
+  other-modules:
+    ParaArrowSpec
+    V3Spec
   hs-source-dirs:      test
   build-depends:
     base        >= 4.16  && < 5,

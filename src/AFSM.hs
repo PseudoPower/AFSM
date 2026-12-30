@@ -8,7 +8,7 @@
 -- Stability   :  experimental
 -- Portability :  non-portable (GHC extensions)
 --
--- Modernized umbrella API for AFSM v0.2 (/Arrowized Functional State Machines/):
+-- Modernized umbrella API for AFSM v0.3 (/Arrowized Functional State Machines/):
 --
 -- * "AFSM.Para": Closure-free parameterized monadic Mealy machines ('PSM')
 --   forming a @Para@ bicategory with explicit-state mode switching ('modePSM',
@@ -22,7 +22,22 @@
 --   'SomePSM' arrows, whole-network JSON-serializable 'SnapPSM' @proc@ arrows,
 --   and 'TimeTravel' counterfactual branch replay.
 -- * "AFSM.Circuit": Typed GADT circuit reification ('Circuit', 'SnapCircuit'),
---   compilation, metrics, and Mermaid / Graphviz DOT / ASCII rendering.
+--   named schema-hashed 'NamedSnapPSM' checkpoints, transparent wiring ('CWire'),
+--   Moore registers ('CMoore'), netlist extraction, and Mermaid / Graphviz DOT /
+--   ASCII rendering.
+-- * "AFSM.Circuit.Causality": Static tropical-semiring causality verification
+--   proving feedback loops free of @<<loop>>@ combinational cycles before runtime.
+-- * "AFSM.Circuit.Optimize": Schema-preserving pure arrow fusion, identity
+--   elimination, and compact zero-unit-state compilation ('compileVerifiedCircuit').
+-- * "AFSM.Verify": Bounded BFS formal model checking with product monitor
+--   automata ('always', 'stateInvariant', 'never', 'eventuallyWithin') and
+--   minimal-length counterexample export to Mermaid and 'CircuitTrace'.
+-- * "AFSM.Migrate": Invertible component-level 'SnapshotDiff' and composable
+--   atomic schema hot upgrades ('MigrationPlan', 'migrateAndRestoreNamed').
+-- * "AFSM.Trace": Delta-compressed circuit execution recording and branching
+--   counterfactual timeline trees ('CircuitRecorder', 'forkRecorderBranch').
+-- * "AFSM.Debug.HTML": Zero-dependency offline single-file interactive SVG
+--   time-travel circuit debugger ('renderDebugHTML', 'writeDebugHTML').
 -- * "AFSM.Concurrent": Backpressured 'BoundedChan', multi-rate 'LatestVar',
 --   burst-folding 'AccumChan', and structured 'StageHandle' pipelines.
 -- * "AFSM.Compat": Zero-friction bidirectional bridges with 2016 @Control.AFSM@
@@ -33,12 +48,24 @@ module AFSM
   ( module AFSM.Para
   , module AFSM.Snapshot
   , module AFSM.Circuit
+  , module AFSM.Circuit.Causality
+  , module AFSM.Circuit.Optimize
+  , module AFSM.Verify
+  , module AFSM.Migrate
+  , module AFSM.Trace
+  , module AFSM.Debug.HTML
   , module AFSM.Concurrent
   , module AFSM.Compat
   ) where
 
 import AFSM.Circuit
+import AFSM.Circuit.Causality
+import AFSM.Circuit.Optimize
 import AFSM.Compat
 import AFSM.Concurrent
+import AFSM.Debug.HTML
+import AFSM.Migrate
 import AFSM.Para
 import AFSM.Snapshot
+import AFSM.Trace
+import AFSM.Verify
