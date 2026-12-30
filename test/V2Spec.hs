@@ -621,13 +621,13 @@ runQuickCheckSuite :: IO Bool
 runQuickCheckSuite = do
   putStrLn "\n--- Running AFSM v0.2 QuickCheck Property Suite ---"
   results <- sequence
-    [ quickCheckResult (withMaxSuccess 100 prop_paraAssociativity)
-    , quickCheckResult (withMaxSuccess 100 prop_paraIdentityLaws)
-    , quickCheckResult (withMaxSuccess 100 prop_delayShiftsStream)
-    , quickCheckResult (withMaxSuccess 100 prop_sumPSMBranchIsolation)
-    , quickCheckResult (withMaxSuccess 100 prop_snapPSMCheckpointMidStream)
-    , quickCheckResult (withMaxSuccess 100 prop_circuitCompilationEquivalence)
-    , quickCheckResult (withMaxSuccess 100 prop_compatRoundTrips)
+    [ quickCheckResult prop_paraAssociativity
+    , quickCheckResult prop_paraIdentityLaws
+    , quickCheckResult prop_delayShiftsStream
+    , quickCheckResult prop_sumPSMBranchIsolation
+    , quickCheckResult prop_snapPSMCheckpointMidStream
+    , quickCheckResult prop_circuitCompilationEquivalence
+    , quickCheckResult prop_compatRoundTrips
     ]
   pure (all isSuccessResult results)
   where

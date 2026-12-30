@@ -778,14 +778,14 @@ prop_maxStackMatchesNaive ops =
 runQuickCheckProps :: IO Bool
 runQuickCheckProps = do
   results <- sequence
-    [ quickCheckResult (withMaxSuccess 100 prop_sfArrowIdentity)
-    , quickCheckResult (withMaxSuccess 100 prop_sfArrowAssoc)
-    , quickCheckResult (withMaxSuccess 100 prop_sfArrowFirstFunctor)
-    , quickCheckResult (withMaxSuccess 100 prop_sfArrowFirstExchange)
-    , quickCheckResult (withMaxSuccess 100 prop_sfArrowChoiceFunctor)
-    , quickCheckResult (withMaxSuccess 100 prop_smhArrowLaws)
-    , quickCheckResult (withMaxSuccess 100 prop_tfSharedArrowAssoc)
-    , quickCheckResult (withMaxSuccess 100 prop_maxStackMatchesNaive)
+    [ quickCheckResult prop_sfArrowIdentity
+    , quickCheckResult prop_sfArrowAssoc
+    , quickCheckResult prop_sfArrowFirstFunctor
+    , quickCheckResult prop_sfArrowFirstExchange
+    , quickCheckResult prop_sfArrowChoiceFunctor
+    , quickCheckResult prop_smhArrowLaws
+    , quickCheckResult prop_tfSharedArrowAssoc
+    , quickCheckResult prop_maxStackMatchesNaive
     ]
   return (all isSuccess results)
 
