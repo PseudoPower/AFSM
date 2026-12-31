@@ -1,0 +1,320 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/PseudoPower/AFSM/schema/afsm-kernel-2.schema.json",
+  "title": "AFSM Kernel JSON IR (kernel/2)",
+  "description": "Language-neutral interchange format for AFSM.Kernel.KernelSpec synchronous circuits, extending kernel/1 with stateful memories (mems), static constant tables (roms), write ports (writes, including static forall loops), and bounded combinational folds (fold). Decoding is structural; identifier, typing, bounds, shadowing, state-cap and acyclicity rules are enforced by AFSM's validateKernel / validateKernelWith. Keys starting with '$' are annotations and ignored everywhere.",
+  "type": "object",
+  "required": ["afsm", "name"],
+  "properties": {
+    "afsm": { "const": "kernel/2" },
+    "name": { "$ref": "#/$defs/ident" },
+    "enums": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "ctors"],
+        "properties": {
+          "name": { "$ref": "#/$defs/ident" },
+          "ctors": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ident" } }
+        },
+        "patternProperties": { "^\\$": true },
+        "additionalProperties": false
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "type"],
+        "properties": {
+          "name": { "$ref": "#/$defs/ident" },
+          "type": { "$ref": "#/$defs/type" }
+        },
+        "patternProperties": { "^\\$": true },
+        "additionalProperties": false
+      }
+    },
+    "regs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "type", "init", "next"],
+        "properties": {
+          "name": { "$ref": "#/$defs/ident" },
+          "type": { "$ref": "#/$defs/type" },
+          "init": { "$ref": "#/$defs/literal" },
+          "next": { "$ref": "#/$defs/expr" }
+        },
+        "patternProperties": { "^\\$": true },
+        "additionalProperties": false
+      }
+    },
+    "wires": { "type": "array", "items": { "$ref": "#/$defs/exprDecl" } },
+    "outputs": { "type": "array", "items": { "$ref": "#/$defs/exprDecl" } },
+    "mems": {
+      "type": "array",
+      "description": "Stateful fixed-size arrays (part of kernel state; reads observe the previous tick).",
+      "items": {
+        "type": "object",
+        "required": ["name", "type", "size"],
+        "properties": {
+          "name": { "$ref": "#/$defs/ident" },
+          "type": { "$ref": "#/$defs/type" },
+          "size": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+          "init": {
+            "description": "Initial contents: either {\"fill\": elem} or an array of exactly 'size' elements. Defaults to fill with the type's canonical zero.",
+            "oneOf": [
+              {
+                "type": "object",
+                "required": ["fill"],
+                "properties": { "fill": { "$ref": "#/$defs/elem" } },
+                "patternProperties": { "^\\$": true },
+                "additionalProperties": false
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": { "$ref": "#/$defs/elem" }
+              }
+            ]
+          },
+          "default": {
+            "description": "Value returned by out-of-bounds reads (idx < 0 or idx >= size). Defaults to the type's canonical zero.",
+            "$ref": "#/$defs/elem"
+          }
+        },
+        "patternProperties": { "^\\$": true },
+        "additionalProperties": false
+      }
+    },
+    "roms": {
+      "type": "array",
+      "description": "Static constant tables (not part of kernel state).",
+      "items": {
+        "type": "object",
+        "required": ["name", "type", "values"],
+        "properties": {
+          "name": { "$ref": "#/$defs/ident" },
+          "type": { "$ref": "#/$defs/type" },
+          "values": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/$defs/elem" }
+          },
+          "default": {
+            "description": "Value returned by out-of-bounds reads. Defaults to the type's canonical zero.",
+            "$ref": "#/$defs/elem"
+          }
+        },
+        "patternProperties": { "^\\$": true },
+        "additionalProperties": false
+      }
+    },
+    "writes": {
+      "type": "array",
+      "description": "Memory write ports evaluated against pre-tick state and committed at end of tick in declaration order (later write wins; out-of-bounds writes dropped).",
+      "items": { "$ref": "#/$defs/writePort" }
+    }
+  },
+  "patternProperties": { "^\\$": true },
+  "additionalProperties": false,
+
+  "$defs": {
+    "ident": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+
+    "int32": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
+
+    "int64": {
+      "description": "64-bit signed integer: a JSON number when |n| <= 2^53-1, otherwise a decimal string (both accepted on input).",
+      "oneOf": [
+        { "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 },
+        { "type": "string", "pattern": "^\\s*-?[0-9]+\\s*$" }
+      ]
+    },
+
+    "type": {
+      "oneOf": [
+        { "enum": ["bool", "i32", "i64", "f64"] },
+        {
+          "type": "object", "required": ["fixed64"],
+          "properties": { "fixed64": { "type": "integer", "minimum": 1, "maximum": 2147483647 } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false
+        },
+        {
+          "type": "object", "required": ["enum"],
+          "properties": { "enum": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false
+        }
+      ]
+    },
+
+    "literal": {
+      "oneOf": [
+        { "type": "object", "required": ["bool"], "properties": { "bool": { "type": "boolean" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["i32"], "properties": { "i32": { "$ref": "#/$defs/int32" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["i64"], "properties": { "i64": { "$ref": "#/$defs/int64" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["fixed64", "scale"],
+          "description": "Scaled fixed-point: real value = fixed64 / scale.",
+          "properties": { "fixed64": { "$ref": "#/$defs/int64" }, "scale": { "type": "integer", "minimum": 1, "maximum": 2147483647 } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["f64"],
+          "properties": {
+            "f64": {
+              "oneOf": [
+                { "type": "number" },
+                { "type": "object", "required": ["bits"],
+                  "description": "Raw IEEE-754 bit pattern (used for NaN, infinities and -0.0).",
+                  "properties": { "bits": { "type": "string", "pattern": "^[0-9a-fA-F]{1,16}$" } },
+                  "patternProperties": { "^\\$": true },
+                  "additionalProperties": false }
+              ]
+            }
+          },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["enum"],
+          "properties": {
+            "enum": { "$ref": "#/$defs/ident" },
+            "ctor": { "$ref": "#/$defs/ident" },
+            "tag": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+          },
+          "oneOf": [ { "required": ["ctor"] }, { "required": ["tag"] } ],
+          "patternProperties": { "^\\$": true }, "additionalProperties": false }
+      ]
+    },
+
+    "elem": {
+      "description": "Compact array element determined by the enclosing mem/rom element type (boolean, number, enum constructor or 64-bit decimal string, {\"bits\": hex} for f64 specials), or a full literal object.",
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "number" },
+        { "type": "string", "pattern": "^([A-Za-z_][A-Za-z0-9_]*|\\s*-?[0-9]+\\s*)$" },
+        {
+          "type": "object",
+          "required": ["bits"],
+          "properties": { "bits": { "type": "string", "pattern": "^[0-9a-fA-F]{1,16}$" } },
+          "patternProperties": { "^\\$": true },
+          "additionalProperties": false
+        },
+        { "$ref": "#/$defs/literal" }
+      ]
+    },
+
+    "writePort": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Single memory write port: write mem[idx] <- val when en.",
+          "required": ["mem", "idx", "val"],
+          "properties": {
+            "mem": { "$ref": "#/$defs/ident" },
+            "idx": { "$ref": "#/$defs/expr" },
+            "val": { "$ref": "#/$defs/expr" },
+            "when": { "$ref": "#/$defs/expr" }
+          },
+          "patternProperties": { "^\\$": true },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Static forall write port over half-open integer range [from, to) in ascending order.",
+          "required": ["forall", "from", "to", "mem", "idx", "val"],
+          "properties": {
+            "forall": { "$ref": "#/$defs/ident" },
+            "from": { "$ref": "#/$defs/int32" },
+            "to": { "$ref": "#/$defs/int32" },
+            "mem": { "$ref": "#/$defs/ident" },
+            "idx": { "$ref": "#/$defs/expr" },
+            "val": { "$ref": "#/$defs/expr" },
+            "when": { "$ref": "#/$defs/expr" }
+          },
+          "patternProperties": { "^\\$": true },
+          "additionalProperties": false
+        }
+      ]
+    },
+
+    "unop": { "enum": ["not", "negWrap", "negSat", "absSat", "i32ToI64", "i64ToI32", "i64ToF64", "enumTag"] },
+
+    "binop": {
+      "enum": [
+        "addWrap", "subWrap", "mulWrap", "addSat", "subSat", "mulSat", "safeQuot", "safeRem",
+        "bitAnd", "bitOr", "bitXor", "shl", "shrLogical", "shrArith",
+        "fAdd", "fSub", "fMul", "fDiv", "min", "max",
+        "eq", "ne", "lt", "le", "gt", "ge", "and", "or"
+      ]
+    },
+
+    "expr": {
+      "oneOf": [
+        { "type": "object", "required": ["lit"], "properties": { "lit": { "$ref": "#/$defs/literal" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["in"], "properties": { "in": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["reg"], "description": "Register value from the previous tick.",
+          "properties": { "reg": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["wire"], "properties": { "wire": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["op", "x"],
+          "properties": { "op": { "$ref": "#/$defs/unop" }, "x": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["op", "a", "b"],
+          "properties": { "op": { "$ref": "#/$defs/binop" }, "a": { "$ref": "#/$defs/expr" }, "b": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["op", "scale", "a", "b"],
+          "description": "Exact saturating fixed-point multiply trunc(a*b/scale).",
+          "properties": {
+            "op": { "const": "fixedMulSat" },
+            "scale": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            "a": { "$ref": "#/$defs/expr" }, "b": { "$ref": "#/$defs/expr" }
+          },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["if", "then", "else"],
+          "properties": { "if": { "$ref": "#/$defs/expr" }, "then": { "$ref": "#/$defs/expr" }, "else": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["clamp", "lo", "hi"],
+          "properties": { "clamp": { "$ref": "#/$defs/expr" }, "lo": { "$ref": "#/$defs/expr" }, "hi": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["mem", "idx"],
+          "description": "Total previous-tick memory read (out-of-bounds returns mem's default).",
+          "properties": { "mem": { "$ref": "#/$defs/ident" }, "idx": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["rom", "idx"],
+          "description": "Total constant ROM read (out-of-bounds returns rom's default).",
+          "properties": { "rom": { "$ref": "#/$defs/ident" }, "idx": { "$ref": "#/$defs/expr" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["local"],
+          "description": "Scoped local variable bound by an enclosing fold or forall write port.",
+          "properties": { "local": { "$ref": "#/$defs/ident" } },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false },
+        { "type": "object", "required": ["fold", "from", "to", "acc", "type", "init", "body"],
+          "description": "Bounded combinational fold over half-open integer range [from, to).",
+          "properties": {
+            "fold": { "$ref": "#/$defs/ident" },
+            "from": { "$ref": "#/$defs/int32" },
+            "to": { "$ref": "#/$defs/int32" },
+            "acc": { "$ref": "#/$defs/ident" },
+            "type": { "$ref": "#/$defs/type" },
+            "init": { "$ref": "#/$defs/expr" },
+            "body": { "$ref": "#/$defs/expr" }
+          },
+          "patternProperties": { "^\\$": true }, "additionalProperties": false }
+      ]
+    },
+
+    "exprDecl": {
+      "type": "object",
+      "required": ["name", "type", "expr"],
+      "properties": {
+        "name": { "$ref": "#/$defs/ident" },
+        "type": { "$ref": "#/$defs/type" },
+        "expr": { "$ref": "#/$defs/expr" }
+      },
+      "patternProperties": { "^\\$": true },
+      "additionalProperties": false
+    }
+  }
+}

@@ -33,6 +33,31 @@
 -- * __Two-phase synchronous registers__: Every 'EReg' reads the /previous/
 --   tick's committed register state while 'ksWires' is statically proved
 --   acyclic, eliminating feedback cycle hazards across all backends.
+--
+-- === Kernel IR v2: Arrays, Memories \& Bounded Loops
+--
+-- * __Memories__ ('KMemDecl', @mem name : T[N] = init, default d@) are
+--   fixed-size arrays that are part of the kernel state. Reads
+--   ('EMemRead', @name[idx]@ with a 'KI32' index) observe the /previous/
+--   tick's contents; an out-of-bounds read (@idx < 0 || idx >= N@) returns
+--   the declared default @d@.
+-- * __ROMs__ ('KRomDecl') are static constant tables with the same total
+--   read semantics ('ERomRead'); they are not part of the state.
+-- * __Write ports__ ('KWritePort', @write m[idx] <- val when en@): any
+--   number per memory. Every @(en, idx, val)@ is evaluated against the
+--   pre-tick state, then all enabled writes commit together with the
+--   registers at the end of the tick, in declaration order (a later write to
+--   the same index wins; out-of-bounds writes are silently dropped). Nothing
+--   inside a tick observes them.
+-- * __@forall@ write ports__ ('kpRange' = @Just (KRange i lo hi)@) are
+--   equivalent to @hi - lo@ ordinary ports for ascending @i@ placed at the
+--   port's declaration position; backends compile them to loops.
+-- * __Folds__ ('EFold', @fold i in lo..hi with acc : T = a0 : body@) are
+--   bounded combinational loops with static bounds whose body may reference
+--   the scoped locals @i@ ('KI32') and @acc@ ('ELocal'), read memories and
+--   ROMs with dynamic indices, and nest further folds.
+-- * Kernels using none of these features are /v1 kernels/; their semantics
+--   and generated code are unchanged.
 -----------------------------------------------------------------------------
 
 module AFSM.Kernel
@@ -41,11 +66,13 @@ module AFSM.Kernel
   , KVal(..)
   , kValType
   , kValBitEq
+  , kTypeZero
   , fixedMulSatExact
 
     -- * First-Order Zero-UB Expressions
   , KUnOp(..)
   , KBinOp(..)
+  , KRange(..)
   , KExpr(..)
 
     -- * Synchronous Kernel Specification
@@ -53,19 +80,45 @@ module AFSM.Kernel
   , KRegDecl(..)
   , KWireDecl(..)
   , KOutDecl(..)
+  , KMemInit(..)
+  , KMemDecl(..)
+  , KRomDecl(..)
+  , KWritePort(..)
   , KernelSpec(..)
+  , emptyKernel
 
     -- * Validation, Topological Sorting & Composition
+  , KValidateOptions(..)
+  , defaultValidateOptions
   , validateKernel
+  , validateKernelWith
   , typecheckExpr
+  , typecheckExprWith
   , composeKernels
+  , composeKernelsWith
+
+    -- * Static Analysis Helpers (shared by the code generators)
+  , kTypeStateBytes
+  , kernelStateBytes
+  , kernelUsesV2
+  , exprUsesV2
+  , exprWireDeps
+  , exprFreeLocals
+  , exprMemReads
+  , KWriteMode(..)
+  , kernelWriteModes
 
     -- * Canonical Reference Interpreter & AFSM Bridge
+  , KState(..)
+  , kStateBitEq
   , kernelInitState
   , evalKernelStep
   , evalKernelStream
+  , evalKernelStreamWith
   , kernelToPSM
+  , kernelToPSMWith
   , kernelToSnapCircuit
+  , kernelToSnapCircuitWith
 
     -- * Ergonomic Host-Haskell Builder Combinators
   , litBool, litI32, litI64, litFixed, litF64, litEnum
@@ -77,12 +130,17 @@ module AFSM.Kernel
   , kMin, kMax, kClamp
   , (.==), (./=), (.<), (.<=), (.>), (.>=), (.&&), (.||)
   , kIf
+    -- ** Arrays, memories & loops (Kernel IR v2)
+  , kMem, kRom, kLocal, kFold
+  , kWrite, kForallWrite
   ) where
 
-import Control.Monad (foldM)
+import Control.Monad (foldM, forM, unless, when)
 import Data.Aeson (FromJSON(..), ToJSON(..), (.:), (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KM
+import qualified Data.Aeson.Types as AesonT
 import Data.Bits (Bits(..))
 import Data.Char (isAlpha, isAlphaNum)
 import Data.Functor.Identity (Identity)
@@ -92,9 +150,12 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
+import qualified Data.Text as T
+import qualified Data.Vector as V
 import Data.Word (Word32, Word64)
-import GHC.Float (castDoubleToWord64)
+import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import GHC.Generics (Generic)
+import Numeric (readHex, showHex)
 
 import AFSM.Circuit
 import AFSM.Para
@@ -168,6 +229,16 @@ kValBitEq (VF64 a) (VF64 b)
   | otherwise          = castDoubleToWord64 a == castDoubleToWord64 b
 kValBitEq a b = a == b
 
+-- | Canonical zero value of a 'KType' (@False@, @0@, @+0.0@, or the first
+-- enum constructor). Used as the implicit default for memory initialisers.
+kTypeZero :: KType -> KVal
+kTypeZero KBool          = VBool False
+kTypeZero KI32           = VI32 0
+kTypeZero KI64           = VI64 0
+kTypeZero (KFixed64 sc)  = VFixed64 sc 0
+kTypeZero KF64           = VF64 0
+kTypeZero (KEnum nm _)   = VEnum nm 0
+
 --------------------------------------------------------------------------------
 -- First-Order Zero-UB Expression Language
 --------------------------------------------------------------------------------
@@ -197,6 +268,15 @@ data KBinOp
   | OpAnd | OpOr
   deriving (Eq, Ord, Show)
 
+-- | Static half-open iteration range @krgVar in [krgLo, krgHi)@ binding a
+-- scoped 'KI32' local variable (used by 'EFold' and @forall@ write ports).
+-- Requires @krgLo <= krgHi@; an empty range performs zero iterations.
+data KRange = KRange
+  { krgVar :: !String
+  , krgLo  :: !Int32
+  , krgHi  :: !Int32
+  } deriving (Eq, Show)
+
 -- | Acyclic combinational expression node.
 data KExpr
   = ELit   !KVal
@@ -207,6 +287,19 @@ data KExpr
   | EBinOp !KBinOp !KExpr !KExpr
   | EIf    !KExpr !KExpr !KExpr
   | EClamp !KExpr !KExpr !KExpr
+  | EMemRead !String !KExpr
+    -- ^ @mem[idx]@ (v2): previous-tick contents of a 'KMemDecl'; the 'KI32'
+    -- index is total (out of bounds yields 'kmDefault').
+  | ERomRead !String !KExpr
+    -- ^ @rom[idx]@ (v2): constant 'KRomDecl' lookup (out of bounds yields
+    -- 'kroDefault').
+  | ELocal !String
+    -- ^ Scoped local variable (v2): an enclosing 'EFold' loop variable or
+    -- accumulator, or the loop variable of a @forall@ write port.
+  | EFold !KRange !String !KType !KExpr !KExpr
+    -- ^ @EFold (KRange i lo hi) acc accType initE body@ (v2): evaluates
+    -- @acc := initE@, then @acc := body@ for @i = lo .. hi-1@, yielding the
+    -- final @acc@. @initE@ cannot see @i@ / @acc@; @body@ sees both.
   deriving (Eq, Show)
 
 --------------------------------------------------------------------------------
@@ -242,8 +335,54 @@ data KOutDecl = KOutDecl
   , koExpr :: !KExpr
   } deriving (Eq, Show)
 
+-- | Initial contents of a 'KMemDecl'.
+data KMemInit
+  = KMemFill !KVal    -- ^ Every element initialised to the same value
+  | KMemList ![KVal]  -- ^ Explicit per-element values (length must equal 'kmSize')
+  deriving (Eq, Show)
+
+-- | Stateful fixed-size memory @mem name : T[N] = init, default d@ (v2).
+-- Part of the kernel state (snapshotted together with the registers).
+data KMemDecl = KMemDecl
+  { kmName    :: !String
+  , kmType    :: !KType     -- ^ Element type
+  , kmSize    :: !Int       -- ^ Number of elements @N >= 1@
+  , kmInit    :: !KMemInit
+  , kmDefault :: !KVal      -- ^ Value returned by out-of-bounds reads
+  } deriving (Eq, Show)
+
+-- | Static constant table @rom name : T[N] = [values], default d@ (v2).
+-- Not part of the state; @N = length kroValues >= 1@.
+data KRomDecl = KRomDecl
+  { kroName    :: !String
+  , kroType    :: !KType    -- ^ Element type
+  , kroValues  :: ![KVal]
+  , kroDefault :: !KVal     -- ^ Value returned by out-of-bounds reads
+  } deriving (Eq, Show)
+
+-- | Memory write port @write mem[idx] <- val when en@ (v2), optionally
+-- replicated by a static @forall i in lo..hi@ range ('kpRange'), in which
+-- case 'kpIdx', 'kpVal' and 'kpWhen' may reference @ELocal i@.
+--
+-- All ports are evaluated against the pre-tick state and committed at the
+-- end of the tick in declaration order (@forall@ iterations in ascending
+-- @i@); a later write to the same index wins and out-of-bounds writes are
+-- dropped.
+data KWritePort = KWritePort
+  { kpMem   :: !String
+  , kpRange :: !(Maybe KRange)
+  , kpIdx   :: !KExpr    -- ^ 'KI32' element index
+  , kpVal   :: !KExpr    -- ^ Value (memory element type)
+  , kpWhen  :: !KExpr    -- ^ 'KBool' write enable
+  } deriving (Eq, Show)
+
 -- | Complete self-contained synchronous circuit specification ready for
 -- Haskell verification, C99, Rust, and WebAssembly code generation.
+--
+-- 'ksMems', 'ksRoms' and 'ksWrites' are the Kernel IR v2 extensions; a
+-- kernel leaving them empty (and using no v2 expression) is a v1 kernel.
+-- Prefer starting from 'emptyKernel' and record update syntax so future
+-- fields default sensibly.
 data KernelSpec = KernelSpec
   { ksName    :: !String
   , ksEnums   :: ![(String, [String])]
@@ -251,7 +390,24 @@ data KernelSpec = KernelSpec
   , ksRegs    :: ![KRegDecl]
   , ksWires   :: ![KWireDecl]
   , ksOutputs :: ![KOutDecl]
+  , ksMems    :: ![KMemDecl]
+  , ksRoms    :: ![KRomDecl]
+  , ksWrites  :: ![KWritePort]
   } deriving (Eq, Show)
+
+-- | A kernel with the given name and no declarations.
+emptyKernel :: String -> KernelSpec
+emptyKernel nm = KernelSpec
+  { ksName    = nm
+  , ksEnums   = []
+  , ksInputs  = []
+  , ksRegs    = []
+  , ksWires   = []
+  , ksOutputs = []
+  , ksMems    = []
+  , ksRoms    = []
+  , ksWrites  = []
+  }
 
 --------------------------------------------------------------------------------
 -- Static Validation, Type Checking & Combinational Acyclicity
@@ -278,6 +434,9 @@ data TypeEnv = TypeEnv
   , teInputs :: !(Map String KType)
   , teRegs   :: !(Map String KType)
   , teWires  :: !(Map String KType)
+  , teMems   :: !(Map String KType)
+  , teRoms   :: !(Map String KType)
+  , teLocals :: !(Map String KType)
   }
 
 isIntType :: KType -> Bool
@@ -295,17 +454,56 @@ isNumericType :: KType -> Bool
 isNumericType KF64 = True
 isNumericType t    = isIntOrFixedType t
 
--- | Statically infer and verify the 'KType' of a 'KExpr' against a 'KernelSpec'.
-typecheckExpr :: KernelSpec -> KExpr -> Either String KType
-typecheckExpr spec = go env
-  where
-    env = TypeEnv
-      { teEnums  = Map.fromList (ksEnums spec)
-      , teInputs = Map.fromList [ (kfName f, kfType f) | f <- ksInputs spec ]
-      , teRegs   = Map.fromList [ (krName r, krType r) | r <- ksRegs spec ]
-      , teWires  = Map.fromList [ (kwName w, kwType w) | w <- ksWires spec ]
-      }
+-- | Errors for an ill-formed 'KType' (fixed-point scale out of range,
+-- undeclared enum, or constructors not matching the enum declaration).
+checkKType :: Map String [String] -> KType -> [String]
+checkKType _ (KFixed64 sc)
+  | sc >= 1 && sc <= 2147483647 = []
+  | otherwise = ["KFixed64 scale must be in [1..2147483647], got " ++ show sc]
+checkKType em (KEnum nm ctors) =
+  case Map.lookup nm em of
+    Nothing -> ["Enum '" ++ nm ++ "' is not declared in ksEnums"]
+    Just declCtors
+      | declCtors == ctors -> []
+      | otherwise -> ["Enum '" ++ nm ++ "' constructors do not match declaration"]
+checkKType _ _ = []
 
+mkTypeEnv :: KernelSpec -> Map String KType -> TypeEnv
+mkTypeEnv spec locals = TypeEnv
+  { teEnums  = Map.fromList (ksEnums spec)
+  , teInputs = Map.fromList [ (kfName f, kfType f) | f <- ksInputs spec ]
+  , teRegs   = Map.fromList [ (krName r, krType r) | r <- ksRegs spec ]
+  , teWires  = Map.fromList [ (kwName w, kwType w) | w <- ksWires spec ]
+  , teMems   = Map.fromList [ (kmName m, kmType m) | m <- ksMems spec ]
+  , teRoms   = Map.fromList [ (kroName r, kroType r) | r <- ksRoms spec ]
+  , teLocals = locals
+  }
+
+prefixErr :: String -> Either String a -> Either String a
+prefixErr ctx (Left e)  = Left (ctx ++ ": " ++ e)
+prefixErr _   (Right x) = Right x
+
+-- | Check a static loop range against the locals already in scope.
+checkRangeIn :: Map String KType -> KRange -> Either String ()
+checkRangeIn locals (KRange v lo hi) = do
+  unless (isValidIdent v) $
+    Left ("invalid loop variable identifier '" ++ v ++ "'")
+  when (Map.member v locals) $
+    Left ("loop variable '" ++ v ++ "' shadows an enclosing local (shadowing is not allowed)")
+  when (lo > hi) $
+    Left ("range " ++ show lo ++ ".." ++ show hi ++ " is reversed (bounds are half-open [lo, hi) and need lo <= hi)")
+
+-- | Statically infer and verify the 'KType' of a 'KExpr' against a
+-- 'KernelSpec' (with no local variables in scope).
+typecheckExpr :: KernelSpec -> KExpr -> Either String KType
+typecheckExpr spec = typecheckExprWith spec Map.empty
+
+-- | Like 'typecheckExpr' with the given scoped local variables in scope
+-- (e.g. @[(\"i\", KI32)]@ for the body of a @forall i@ write port, or the
+-- enclosing fold variables when type checking a sub-expression of a fold).
+typecheckExprWith :: KernelSpec -> Map String KType -> KExpr -> Either String KType
+typecheckExprWith spec locals0 = go (mkTypeEnv spec locals0)
+  where
     go :: TypeEnv -> KExpr -> Either String KType
     go e (ELit v)  = kValType (teEnums e) v
     go e (EIn nm)  = maybe (Left ("Unknown input '" ++ nm ++ "'")) Right (Map.lookup nm (teInputs e))
@@ -398,16 +596,151 @@ typecheckExpr spec = go env
         else if tx /= tlo || tx /= thi
           then Left ("EClamp type mismatch: " ++ show (tx, tlo, thi))
           else Right tx
+    go e (EMemRead nm ix) = do
+      elemT <- case Map.lookup nm (teMems e) of
+        Just t -> Right t
+        Nothing
+          | Map.member nm (teRoms e) -> Left ("'" ++ nm ++ "' is a rom, not a mem (use ERomRead / {\"rom\": ...})")
+          | otherwise                -> Left ("Unknown mem '" ++ nm ++ "'")
+      checkIndex e ("mem '" ++ nm ++ "'") ix
+      Right elemT
+    go e (ERomRead nm ix) = do
+      elemT <- case Map.lookup nm (teRoms e) of
+        Just t -> Right t
+        Nothing
+          | Map.member nm (teMems e) -> Left ("'" ++ nm ++ "' is a mem, not a rom (use EMemRead / {\"mem\": ...})")
+          | otherwise                -> Left ("Unknown rom '" ++ nm ++ "'")
+      checkIndex e ("rom '" ++ nm ++ "'") ix
+      Right elemT
+    go e (ELocal nm) =
+      case Map.lookup nm (teLocals e) of
+        Just t  -> Right t
+        Nothing -> Left ("Unbound local '" ++ nm ++ "' (locals exist only inside fold bodies and forall write ports"
+                         ++ (if Map.null (teLocals e) then "" else "; in scope: " ++ List.intercalate ", " (Map.keys (teLocals e)))
+                         ++ ")")
+    go e (EFold rng acc accT ini body) =
+      prefixErr ("fold over '" ++ krgVar rng ++ "' with accumulator '" ++ acc ++ "'") $ do
+        checkRangeIn (teLocals e) rng
+        unless (isValidIdent acc) $
+          Left ("invalid accumulator identifier '" ++ acc ++ "'")
+        when (acc == krgVar rng) $
+          Left "loop variable and accumulator must have distinct names"
+        when (Map.member acc (teLocals e)) $
+          Left ("accumulator '" ++ acc ++ "' shadows an enclosing local (shadowing is not allowed)")
+        case checkKType (teEnums e) accT of
+          (err : _) -> Left ("accumulator type: " ++ err)
+          []        -> Right ()
+        tInit <- prefixErr "init" (go e ini)
+        when (tInit /= accT) $
+          Left ("init type " ++ show tInit ++ " /= accumulator type " ++ show accT)
+        let e' = e { teLocals = Map.insert acc accT (Map.insert (krgVar rng) KI32 (teLocals e)) }
+        tBody <- prefixErr "body" (go e' body)
+        when (tBody /= accT) $
+          Left ("body type " ++ show tBody ++ " /= accumulator type " ++ show accT)
+        Right accT
 
+    checkIndex e what ix = do
+      t <- prefixErr ("index of " ++ what) (go e ix)
+      unless (t == KI32) $
+        Left ("index of " ++ what ++ " must be KI32, got " ++ show t)
+
+-- | Direct sub-expressions of an expression node.
+exprChildren :: KExpr -> [KExpr]
+exprChildren (ELit _)            = []
+exprChildren (EIn _)             = []
+exprChildren (EReg _)            = []
+exprChildren (EVar _)            = []
+exprChildren (EUnOp _ x)         = [x]
+exprChildren (EBinOp _ x y)      = [x, y]
+exprChildren (EIf c t f)         = [c, t, f]
+exprChildren (EClamp x l h)      = [x, l, h]
+exprChildren (EMemRead _ ix)     = [ix]
+exprChildren (ERomRead _ ix)     = [ix]
+exprChildren (ELocal _)          = []
+exprChildren (EFold _ _ _ i b)   = [i, b]
+
+-- | Names of all wires ('EVar') referenced anywhere inside an expression.
 exprWireDeps :: KExpr -> Set String
-exprWireDeps (ELit _)        = Set.empty
-exprWireDeps (EIn _)         = Set.empty
-exprWireDeps (EReg _)        = Set.empty
-exprWireDeps (EVar v)        = Set.singleton v
-exprWireDeps (EUnOp _ x)     = exprWireDeps x
-exprWireDeps (EBinOp _ x y)  = Set.union (exprWireDeps x) (exprWireDeps y)
-exprWireDeps (EIf c t f)     = Set.unions [exprWireDeps c, exprWireDeps t, exprWireDeps f]
-exprWireDeps (EClamp x l h)  = Set.unions [exprWireDeps x, exprWireDeps l, exprWireDeps h]
+exprWireDeps (EVar v) = Set.singleton v
+exprWireDeps e        = Set.unions (map exprWireDeps (exprChildren e))
+
+-- | Free 'ELocal' references of an expression (variables bound by an inner
+-- 'EFold' are excluded).
+exprFreeLocals :: KExpr -> Set String
+exprFreeLocals (ELocal v) = Set.singleton v
+exprFreeLocals (EFold rng acc _ ini body) =
+  Set.union (exprFreeLocals ini)
+            (Set.delete acc (Set.delete (krgVar rng) (exprFreeLocals body)))
+exprFreeLocals e = Set.unions (map exprFreeLocals (exprChildren e))
+
+-- | Names of all memories read ('EMemRead') anywhere inside an expression.
+exprMemReads :: KExpr -> Set String
+exprMemReads (EMemRead nm ix) = Set.insert nm (exprMemReads ix)
+exprMemReads e                = Set.unions (map exprMemReads (exprChildren e))
+
+-- | Does an expression use any Kernel IR v2 construct ('EMemRead',
+-- 'ERomRead', 'ELocal', 'EFold')?
+exprUsesV2 :: KExpr -> Bool
+exprUsesV2 (EMemRead _ _)    = True
+exprUsesV2 (ERomRead _ _)    = True
+exprUsesV2 (ELocal _)        = True
+exprUsesV2 (EFold _ _ _ _ _) = True
+exprUsesV2 e                 = any exprUsesV2 (exprChildren e)
+
+-- | Does a kernel use any Kernel IR v2 feature (memories, ROMs, write ports,
+-- or v2 expressions)? Kernels for which this is 'False' are v1 kernels and
+-- keep their v1 JSON encoding and generated code.
+kernelUsesV2 :: KernelSpec -> Bool
+kernelUsesV2 spec =
+  not (null (ksMems spec) && null (ksRoms spec) && null (ksWrites spec))
+    || any exprUsesV2 (map krNext (ksRegs spec) ++ map kwExpr (ksWires spec) ++ map koExpr (ksOutputs spec))
+
+-- | Canonical per-element state footprint in bytes used for the state size
+-- cap (and by the WebAssembly layout): 4 for 'KBool' / 'KI32' / 'KEnum',
+-- 8 for 'KI64' / 'KFixed64' / 'KF64'.
+kTypeStateBytes :: KType -> Int
+kTypeStateBytes KBool        = 4
+kTypeStateBytes KI32         = 4
+kTypeStateBytes (KEnum _ _)  = 4
+kTypeStateBytes KI64         = 8
+kTypeStateBytes (KFixed64 _) = 8
+kTypeStateBytes KF64         = 8
+
+-- | Canonical total state footprint (registers + memories) in bytes, as
+-- checked against 'kvoMaxStateBytes'.
+kernelStateBytes :: KernelSpec -> Integer
+kernelStateBytes spec =
+  sum [ toInteger (kTypeStateBytes (krType r)) | r <- ksRegs spec ]
+    + sum [ toInteger (kmSize m) * toInteger (kTypeStateBytes (kmType m)) | m <- ksMems spec ]
+
+-- | How a backend should lower each write port (one entry per 'ksWrites'
+-- element, in order).
+--
+-- Commit order is: all memory writes in declaration order, then registers.
+-- A @forall@ port can therefore be evaluated /during/ the commit phase
+-- (no temporary buffer) when none of its expressions read a memory written
+-- by the port itself or by an earlier port; it then still observes exactly
+-- the pre-tick state.
+data KWriteMode
+  = WriteScalar        -- ^ Single port: @(en, idx, val)@ precomputed into scalar temporaries
+  | WriteLoopInPlace   -- ^ @forall@ port evaluated in the commit loop itself
+  | WriteLoopBuffered  -- ^ @forall@ port precomputed into temporary buffers of length @hi - lo@
+  deriving (Eq, Show)
+
+-- | Lowering plan for 'ksWrites' (see 'KWriteMode').
+kernelWriteModes :: KernelSpec -> [KWriteMode]
+kernelWriteModes spec = go Set.empty (ksWrites spec)
+  where
+    go _ [] = []
+    go written (p : ps) =
+      let written' = Set.insert (kpMem p) written
+          memReads = Set.unions (map exprMemReads [kpIdx p, kpVal p, kpWhen p])
+          mode = case kpRange p of
+            Nothing -> WriteScalar
+            Just _
+              | Set.null (Set.intersection memReads written') -> WriteLoopInPlace
+              | otherwise                                  -> WriteLoopBuffered
+      in mode : go written' ps
 
 topoSortWires :: [KWireDecl] -> Either String [KWireDecl]
 topoSortWires wires =
@@ -430,11 +763,30 @@ topoSortWires wires =
        let orderedNames = reverse revOrder
        Right [ w | nm <- orderedNames, Just w <- [Map.lookup nm wireMap] ]
 
+-- | Options for 'validateKernelWith'.
+newtype KValidateOptions = KValidateOptions
+  { kvoMaxStateBytes :: Int
+    -- ^ Upper bound on 'kernelStateBytes' (registers + memories, canonical
+    -- 4 / 8-byte elements). Default: 64 KiB. Raise it (e.g. to 1 MiB) for
+    -- kernels with large memories.
+  } deriving (Eq, Show)
+
+-- | Default options: 64 KiB state cap.
+defaultValidateOptions :: KValidateOptions
+defaultValidateOptions = KValidateOptions { kvoMaxStateBytes = 65536 }
+
 -- | Validate identifiers, uniqueness, enum bounds, fixed-point scales, static
 -- expression types, and combinational wire acyclicity, returning a
--- topologically sorted 'KernelSpec'.
+-- topologically sorted 'KernelSpec'. Uses 'defaultValidateOptions'.
 validateKernel :: KernelSpec -> Either [String] KernelSpec
-validateKernel spec =
+validateKernel = validateKernelWith defaultValidateOptions
+
+-- | 'validateKernel' with explicit 'KValidateOptions'. In addition to the v1
+-- checks this validates memories, ROMs and write ports (element types,
+-- sizes, initialisers, defaults, 'KI32' indices, scoping and shadowing of
+-- locals, static ranges) and the total state size cap.
+validateKernelWith :: KValidateOptions -> KernelSpec -> Either [String] KernelSpec
+validateKernelWith opts spec =
   let errs0 =
         [ "Invalid kernel name '" ++ ksName spec ++ "'" | not (isValidIdent (ksName spec)) ]
         ++ checkEnums (ksEnums spec)
@@ -442,17 +794,111 @@ validateKernel spec =
         ++ checkUnique "register" (map krName (ksRegs spec))
         ++ checkUnique "wire" (map kwName (ksWires spec))
         ++ checkUnique "output" (map koName (ksOutputs spec))
+        ++ checkUnique "mem" (map kmName (ksMems spec))
+        ++ checkUnique "rom" (map kroName (ksRoms spec))
+        ++ [ "Name '" ++ nm ++ "' is declared both as a mem and as a rom"
+           | nm <- Set.toList (Set.intersection (Set.fromList (map kmName (ksMems spec)))
+                                                (Set.fromList (map kroName (ksRoms spec)))) ]
+        ++ [ "Name '" ++ nm ++ "' is declared both as a register and as a mem (both live in the state)"
+           | nm <- Set.toList (Set.intersection (Set.fromList (map krName (ksRegs spec)))
+                                                (Set.fromList (map kmName (ksMems spec)))) ]
         ++ checkTypesValid
+        ++ concatMap checkMem (ksMems spec)
+        ++ concatMap checkRom (ksRoms spec)
+        ++ concat (zipWith checkPort [0 :: Int ..] (ksWrites spec))
+        ++ checkStateCap
       enumMap = Map.fromList (ksEnums spec)
       checkTypesValid =
-        concatMap (checkType enumMap . kfType) (ksInputs spec)
-        ++ concatMap (checkType enumMap . krType) (ksRegs spec)
-        ++ concatMap (checkType enumMap . kwType) (ksWires spec)
-        ++ concatMap (checkType enumMap . koType) (ksOutputs spec)
+        concatMap (checkKType enumMap . kfType) (ksInputs spec)
+        ++ concatMap (checkKType enumMap . krType) (ksRegs spec)
+        ++ concatMap (checkKType enumMap . kwType) (ksWires spec)
+        ++ concatMap (checkKType enumMap . koType) (ksOutputs spec)
         ++ concatMap (checkRegInit enumMap) (ksRegs spec)
         ++ concatMap checkWireType (ksWires spec)
         ++ concatMap checkRegNext (ksRegs spec)
         ++ concatMap checkOutType (ksOutputs spec)
+
+      -- Element values of an array declaration (only the first bad one is reported).
+      checkElems what elemT vals =
+        case [ (k, msg) | (k, v) <- zip [0 :: Int ..] vals, Just msg <- [badElem elemT v] ] of
+          []             -> []
+          ((k, msg) : _) -> [what ++ " value #" ++ show k ++ " " ++ msg]
+      badElem elemT v =
+        case kValType enumMap v of
+          Left e -> Just ("is invalid: " ++ e)
+          Right t
+            | t == elemT -> Nothing
+            | otherwise  -> Just ("has type " ++ show t ++ ", expected element type " ++ show elemT)
+
+      checkMem m =
+        let pre = "Mem '" ++ kmName m ++ "'"
+            elemT = kmType m
+            typeErrs = [ pre ++ " element type: " ++ e | e <- checkKType enumMap elemT ]
+        in typeErrs
+           ++ [ pre ++ " size must be >= 1, got " ++ show (kmSize m) | kmSize m < 1 ]
+           ++ [ pre ++ " size " ++ show (kmSize m) ++ " exceeds the maximum 2147483647" | kmSize m > 2147483647 ]
+           ++ (if not (null typeErrs) then [] else
+                 (case kmInit m of
+                    KMemFill v  -> checkElems (pre ++ " init fill") elemT [v]
+                    KMemList vs
+                      | length vs /= kmSize m ->
+                          [pre ++ " init list has " ++ show (length vs) ++ " values but the mem size is " ++ show (kmSize m)]
+                      | otherwise -> checkElems (pre ++ " init list") elemT vs)
+                 ++ checkElems (pre ++ " default") elemT [kmDefault m])
+
+      checkRom r =
+        let pre = "Rom '" ++ kroName r ++ "'"
+            elemT = kroType r
+            typeErrs = [ pre ++ " element type: " ++ e | e <- checkKType enumMap elemT ]
+            n = length (kroValues r)
+        in typeErrs
+           ++ [ pre ++ " must have at least one value" | n < 1 ]
+           ++ [ pre ++ " has " ++ show n ++ " values, exceeding the maximum 2147483647" | n > 2147483647 ]
+           ++ (if not (null typeErrs) then [] else
+                 checkElems (pre ++ " values") elemT (kroValues r)
+                 ++ checkElems (pre ++ " default") elemT [kroDefault r])
+
+      memTypes = Map.fromList [ (kmName m, kmType m) | m <- ksMems spec ]
+      romNames = Set.fromList (map kroName (ksRoms spec))
+
+      checkPort k p =
+        let desc = case kpRange p of
+              Nothing                 -> "write " ++ kpMem p ++ "[..]"
+              Just (KRange v lo hi)   -> "forall " ++ v ++ " in " ++ show lo ++ ".." ++ show hi ++ ": write " ++ kpMem p ++ "[..]"
+            pre = "Write port #" ++ show k ++ " (" ++ desc ++ ")"
+            memErrs = case Map.lookup (kpMem p) memTypes of
+              Just _ -> []
+              Nothing
+                | Set.member (kpMem p) romNames -> [pre ++ ": cannot write to rom '" ++ kpMem p ++ "' (roms are read-only)"]
+                | otherwise                     -> [pre ++ ": unknown mem '" ++ kpMem p ++ "'"]
+            rangeErrs = case kpRange p of
+              Nothing  -> []
+              Just rng -> either (\e -> [pre ++ ": " ++ e]) (const []) (checkRangeIn Map.empty rng)
+            locals = case kpRange p of
+              Nothing  -> Map.empty
+              Just rng -> Map.singleton (krgVar rng) KI32
+            exprErr what expected ex =
+              case typecheckExprWith spec locals ex of
+                Left e -> [pre ++ " " ++ what ++ ": " ++ e]
+                Right t
+                  | Just t == expected || expected == Nothing -> []
+                  | otherwise -> [pre ++ " " ++ what ++ " has type " ++ show t ++ ", expected " ++ maybe "?" show expected]
+        in memErrs ++ rangeErrs
+           ++ exprErr "index" (Just KI32) (kpIdx p)
+           ++ exprErr "value" (Map.lookup (kpMem p) memTypes) (kpVal p)
+           ++ exprErr "enable (when)" (Just KBool) (kpWhen p)
+
+      checkStateCap =
+        let total = kernelStateBytes spec
+            cap   = kvoMaxStateBytes opts
+            regB  = sum [ toInteger (kTypeStateBytes (krType r)) | r <- ksRegs spec ]
+            memB  = [ kmName m ++ "=" ++ show (toInteger (kmSize m) * toInteger (kTypeStateBytes (kmType m)))
+                    | m <- ksMems spec ]
+        in [ "Kernel state is " ++ show total ++ " bytes (registers: " ++ show regB
+             ++ (if null memB then "" else "; mems: " ++ List.intercalate ", " memB)
+             ++ "), exceeding the cap of " ++ show cap
+             ++ " bytes; raise kvoMaxStateBytes via validateKernelWith"
+           | total > toInteger cap ]
   in if not (null errs0)
        then Left errs0
        else case topoSortWires (ksWires spec) of
@@ -476,17 +922,6 @@ validateKernel spec =
     findDups seen acc (x : xs)
       | Set.member x seen = findDups seen (x : acc) xs
       | otherwise         = findDups (Set.insert x seen) acc xs
-
-    checkType _ (KFixed64 sc)
-      | sc >= 1 && sc <= 2147483647 = []
-      | otherwise = ["KFixed64 scale must be in [1..2147483647], got " ++ show sc]
-    checkType em (KEnum nm ctors) =
-      case Map.lookup nm em of
-        Nothing -> ["Enum '" ++ nm ++ "' is not declared in ksEnums"]
-        Just declCtors
-          | declCtors == ctors -> []
-          | otherwise -> ["Enum '" ++ nm ++ "' constructors do not match declaration"]
-    checkType _ _ = []
 
     checkRegInit em r =
       case kValType em (krInit r) of
@@ -522,16 +957,28 @@ validateKernel spec =
 
 -- | Sequentially compose two 'KernelSpec's into a single flat 'KernelSpec' by
 -- wiring @(upstreamOutputName, downstreamInputName)@ pairs and automatically
--- prefixing internal registers and wires to avoid collisions.
+-- prefixing internal registers, wires, memories and ROMs to avoid collisions
+-- (fold / @forall@ locals are lexically scoped and need no renaming).
 composeKernels
   :: String             -- ^ Composite kernel name
   -> KernelSpec         -- ^ Upstream kernel
   -> KernelSpec         -- ^ Downstream kernel
   -> [(String, String)] -- ^ Wiring pairs @(upOutputName, downInputName)@
   -> Either [String] KernelSpec
-composeKernels newName k1 k2 wiring = do
-  v1 <- validateKernel k1
-  v2 <- validateKernel k2
+composeKernels = composeKernelsWith defaultValidateOptions
+
+-- | 'composeKernels' with explicit 'KValidateOptions' (applied to both
+-- inputs and to the composite, e.g. to raise the state size cap).
+composeKernelsWith
+  :: KValidateOptions
+  -> String
+  -> KernelSpec
+  -> KernelSpec
+  -> [(String, String)]
+  -> Either [String] KernelSpec
+composeKernelsWith opts newName k1 k2 wiring = do
+  v1 <- validateKernelWith opts k1
+  v2 <- validateKernelWith opts k2
   let wiredDownIns = Set.fromList (map snd wiring)
       upOutMap     = Map.fromList [ (koName o, o) | o <- ksOutputs v1 ]
       downInMap    = Map.fromList [ (kfName f, f) | f <- ksInputs v2 ]
@@ -550,9 +997,9 @@ composeKernels newName k1 k2 wiring = do
       let p1 s = "s1_" ++ s
           p2 s = "s2_" ++ s
           bridgeName di = "bridge_" ++ di
-          -- Prefix registers/wires of k1 & k2; keep exposed inputs/outputs clean
-          rew1 = rewriteExpr Right p1 p1
-          rew2 = rewriteExpr (\inNm -> if Set.member inNm wiredDownIns then Left (bridgeName inNm) else Right inNm) p2 p2
+          -- Prefix registers/wires/mems/roms of k1 & k2; keep exposed inputs/outputs clean
+          rew1 = rewriteExpr Right p1
+          rew2 = rewriteExpr (\inNm -> if Set.member inNm wiredDownIns then Left (bridgeName inNm) else Right inNm) p2
           wires1 = [ KWireDecl (p1 (kwName w)) (kwType w) (rew1 (kwExpr w)) | w <- ksWires v1 ]
           bridgeWires =
             [ KWireDecl (bridgeName di) (koType o) (rew1 (koExpr o))
@@ -563,28 +1010,48 @@ composeKernels newName k1 k2 wiring = do
           regs1  = [ KRegDecl (p1 (krName r)) (krType r) (krInit r) (rew1 (krNext r)) | r <- ksRegs v1 ]
           regs2  = [ KRegDecl (p2 (krName r)) (krType r) (krInit r) (rew2 (krNext r)) | r <- ksRegs v2 ]
           outs2  = [ KOutDecl (koName o) (koType o) (rew2 (koExpr o)) | o <- ksOutputs v2 ]
+          mems1  = [ m { kmName = p1 (kmName m) } | m <- ksMems v1 ]
+          mems2  = [ m { kmName = p2 (kmName m) } | m <- ksMems v2 ]
+          roms1  = [ r { kroName = p1 (kroName r) } | r <- ksRoms v1 ]
+          roms2  = [ r { kroName = p2 (kroName r) } | r <- ksRoms v2 ]
+          writes1 = map (rewritePort p1 rew1) (ksWrites v1)
+          writes2 = map (rewritePort p2 rew2) (ksWrites v2)
           unwiredDownIns = [ f | f <- ksInputs v2, not (Set.member (kfName f) wiredDownIns) ]
           mergedEnums = List.nubBy (\a b -> fst a == fst b) (ksEnums v1 ++ ksEnums v2)
-      in validateKernel KernelSpec
+      in validateKernelWith opts KernelSpec
            { ksName    = newName
            , ksEnums   = mergedEnums
            , ksInputs  = ksInputs v1 ++ unwiredDownIns
            , ksRegs    = regs1 ++ regs2
            , ksWires   = wires1 ++ bridgeWires ++ wires2
            , ksOutputs = outs2
+           , ksMems    = mems1 ++ mems2
+           , ksRoms    = roms1 ++ roms2
+           , ksWrites  = writes1 ++ writes2
            }
   where
-    rewriteExpr :: (String -> Either String String) -> (String -> String) -> (String -> String) -> KExpr -> KExpr
-    rewriteExpr fIn fReg fVar = go
+    rewriteExpr :: (String -> Either String String) -> (String -> String) -> KExpr -> KExpr
+    rewriteExpr fIn pfx = go
       where
-        go e@(ELit _)    = e
-        go (EIn nm)      = case fIn nm of Left w -> EVar w; Right i -> EIn i
-        go (EReg nm)     = EReg (fReg nm)
-        go (EVar nm)     = EVar (fVar nm)
-        go (EUnOp op x)  = EUnOp op (go x)
-        go (EBinOp o x y) = EBinOp o (go x) (go y)
-        go (EIf c t f)   = EIf (go c) (go t) (go f)
-        go (EClamp x l h) = EClamp (go x) (go l) (go h)
+        go e@(ELit _)       = e
+        go (EIn nm)         = case fIn nm of Left w -> EVar w; Right i -> EIn i
+        go (EReg nm)        = EReg (pfx nm)
+        go (EVar nm)        = EVar (pfx nm)
+        go (EUnOp op x)     = EUnOp op (go x)
+        go (EBinOp o x y)   = EBinOp o (go x) (go y)
+        go (EIf c t f)      = EIf (go c) (go t) (go f)
+        go (EClamp x l h)   = EClamp (go x) (go l) (go h)
+        go (EMemRead nm ix) = EMemRead (pfx nm) (go ix)
+        go (ERomRead nm ix) = ERomRead (pfx nm) (go ix)
+        go e@(ELocal _)     = e  -- lexically scoped: never renamed
+        go (EFold rng acc t ini body) = EFold rng acc t (go ini) (go body)
+
+    rewritePort pfx rew p = p
+      { kpMem  = pfx (kpMem p)
+      , kpIdx  = rew (kpIdx p)
+      , kpVal  = rew (kpVal p)
+      , kpWhen = rew (kpWhen p)
+      }
 
 --------------------------------------------------------------------------------
 -- Canonical Reference Semantics (Bit-Exact Oracle)
@@ -717,89 +1184,276 @@ evalBinOp OpAnd (VBool a) (VBool b) = Right (VBool (a && b))
 evalBinOp OpOr  (VBool a) (VBool b) = Right (VBool (a || b))
 evalBinOp op a b = Left ("evalBinOp type error: " ++ show op ++ " on " ++ show (a, b))
 
-evalExpr :: Map String KVal -> Map String KVal -> Map String KVal -> KExpr -> Either String KVal
-evalExpr ins regs wires = go
+-- | Complete runtime state of a kernel: committed registers plus the
+-- contents of every memory ('KMemDecl'). ROMs are constant and therefore
+-- not part of the state.
+--
+-- JSON snapshot format: a kernel without memories serialises to exactly
+-- the v1 register map @{regName: KVal}@. With memories the snapshot is
+-- @{\"$regs\": {regName: KVal}, \"$mems\": {memName: typedArray}}@ where a
+-- typed array is @{\"t\":\"i32\",\"v\":[..]}@, @{\"t\":\"i64\",\"v\":[..]}@,
+-- @{\"t\":\"bool\",\"v\":[..]}@, @{\"t\":\"fixed64\",\"s\":scale,\"v\":[..]}@,
+-- @{\"t\":\"enum\",\"e\":enumName,\"v\":[tags]}@ or
+-- @{\"t\":\"f64\",\"bits\":[\"<16 hex digits>\", ..]}@ (IEEE-754 bit patterns,
+-- so NaN payloads and @-0.0@ survive).
+data KState = KState
+  { kstRegs :: !(Map String KVal)
+  , kstMems :: !(Map String (V.Vector KVal))
+  } deriving (Eq, Show)
+
+-- | Bit-exact equality for 'KState' using 'kValBitEq' on every register and
+-- every memory element (so @-0.0@ vs @+0.0@ is distinguished and two @NaN@s
+-- compare equal).
+kStateBitEq :: KState -> KState -> Bool
+kStateBitEq a b =
+  Map.keys (kstRegs a) == Map.keys (kstRegs b)
+    && and (Map.elems (Map.intersectionWith kValBitEq (kstRegs a) (kstRegs b)))
+    && Map.keys (kstMems a) == Map.keys (kstMems b)
+    && and (Map.elems (Map.intersectionWith vecEq (kstMems a) (kstMems b)))
   where
-    go (ELit v)  = Right v
-    go (EIn nm)  = maybe (Left ("Missing runtime input '" ++ nm ++ "'")) Right (Map.lookup nm ins)
-    go (EReg nm) = maybe (Left ("Missing runtime register '" ++ nm ++ "'")) Right (Map.lookup nm regs)
-    go (EVar nm) = maybe (Left ("Missing runtime wire '" ++ nm ++ "'")) Right (Map.lookup nm wires)
-    go (EUnOp op x) = go x >>= evalUnOp op
-    go (EBinOp op x y) = do
-      vx <- go x
-      vy <- go y
+    vecEq xs ys = V.length xs == V.length ys && V.and (V.zipWith kValBitEq xs ys)
+
+instance ToJSON KState where
+  toJSON st
+    | Map.null (kstMems st) = toJSON (kstRegs st)
+    | otherwise = Aeson.object
+        [ Key.fromString "$regs" .= kstRegs st
+        , Key.fromString "$mems" .= Aeson.object
+            [ Key.fromString nm .= memArrayToJSON vs | (nm, vs) <- Map.toList (kstMems st) ]
+        ]
+
+instance FromJSON KState where
+  parseJSON v@(Aeson.Object obj)
+    | Just memsV <- KM.lookup (Key.fromString "$mems") obj = do
+        regs <- maybe (pure Map.empty) parseJSON (KM.lookup (Key.fromString "$regs") obj)
+        memsObj <- Aeson.withObject "KState $mems" pure memsV
+        mems <- forM (KM.toList memsObj) $ \(k, arr) -> do
+          vs <- memArrayFromJSON arr
+          pure (Key.toString k, vs)
+        pure (KState regs (Map.fromList mems))
+    | otherwise = (\regs -> KState regs Map.empty) <$> parseJSON v
+  parseJSON other = (\regs -> KState regs Map.empty) <$> parseJSON other
+
+memArrayToJSON :: V.Vector KVal -> Aeson.Value
+memArrayToJSON vs = case V.toList vs of
+  (VBool _ : _)       -> tagged "bool"  [ Key.fromString "v" .= [ b | VBool b <- V.toList vs ] ]
+  (VI32 _ : _)        -> tagged "i32"   [ Key.fromString "v" .= [ n | VI32 n <- V.toList vs ] ]
+  (VI64 _ : _)        -> tagged "i64"   [ Key.fromString "v" .= [ n | VI64 n <- V.toList vs ] ]
+  (VFixed64 sc _ : _) -> tagged "fixed64" [ Key.fromString "s" .= sc, Key.fromString "v" .= [ n | VFixed64 _ n <- V.toList vs ] ]
+  (VF64 _ : _)        -> tagged "f64"   [ Key.fromString "bits" .= [ hex16 (castDoubleToWord64 d) | VF64 d <- V.toList vs ] ]
+  (VEnum nm _ : _)    -> tagged "enum"  [ Key.fromString "e" .= nm, Key.fromString "v" .= [ t | VEnum _ t <- V.toList vs ] ]
+  []                  -> toJSON (V.toList vs)
+  where
+    tagged :: String -> [(Key.Key, Aeson.Value)] -> Aeson.Value
+    tagged t kvs = Aeson.object ((Key.fromString "t", toJSON t) : kvs)
+    hex16 w = let s = showHex w "" in replicate (16 - length s) '0' ++ s
+
+memArrayFromJSON :: Aeson.Value -> AesonT.Parser (V.Vector KVal)
+memArrayFromJSON = Aeson.withObject "typed mem array" $ \obj -> do
+  t <- obj .: Key.fromString "t"
+  case (t :: String) of
+    "bool"    -> V.fromList . map VBool <$> obj .: Key.fromString "v"
+    "i32"     -> V.fromList . map VI32 <$> obj .: Key.fromString "v"
+    "i64"     -> V.fromList . map VI64 <$> obj .: Key.fromString "v"
+    "fixed64" -> do
+      sc <- obj .: Key.fromString "s"
+      V.fromList . map (VFixed64 sc) <$> obj .: Key.fromString "v"
+    "enum"    -> do
+      nm <- obj .: Key.fromString "e"
+      V.fromList . map (VEnum nm) <$> obj .: Key.fromString "v"
+    "f64"     -> do
+      hs <- obj .: Key.fromString "bits"
+      V.fromList <$> mapM parseBits (hs :: [T.Text])
+    other     -> fail ("Unknown typed mem array tag: " ++ other)
+  where
+    parseBits h = case readHex (T.unpack h) of
+      [(w, "")] | T.length h == 16 -> pure (VF64 (castWord64ToDouble w))
+      _ -> fail ("Invalid f64 bit pattern (expected 16 hex digits): " ++ T.unpack h)
+
+-- | Read-only evaluation context of one tick.
+data EvalCtx = EvalCtx
+  { ecInputs :: !(Map String KVal)
+  , ecRegs   :: !(Map String KVal)
+  , ecWires  :: !(Map String KVal)
+  , ecMems   :: !(Map String (V.Vector KVal, KVal))  -- ^ contents, default
+  , ecRoms   :: !(Map String (V.Vector KVal, KVal))  -- ^ values, default
+  }
+
+-- | Total array read: out-of-bounds indices yield the default.
+readArr :: (V.Vector KVal, KVal) -> Int32 -> KVal
+readArr (vs, d) i
+  | i < 0 || fromIntegral i >= V.length vs = d
+  | otherwise = V.unsafeIndex vs (fromIntegral i)
+
+evalExpr :: EvalCtx -> Map String KVal -> KExpr -> Either String KVal
+evalExpr ctx = go
+  where
+    go _ (ELit v)  = Right v
+    go _ (EIn nm)  = maybe (Left ("Missing runtime input '" ++ nm ++ "'")) Right (Map.lookup nm (ecInputs ctx))
+    go _ (EReg nm) = maybe (Left ("Missing runtime register '" ++ nm ++ "'")) Right (Map.lookup nm (ecRegs ctx))
+    go _ (EVar nm) = maybe (Left ("Missing runtime wire '" ++ nm ++ "'")) Right (Map.lookup nm (ecWires ctx))
+    go ls (EUnOp op x) = go ls x >>= evalUnOp op
+    go ls (EBinOp op x y) = do
+      vx <- go ls x
+      vy <- go ls y
       evalBinOp op vx vy
-    go (EIf c t f) = do
-      vc <- go c
+    go ls (EIf c t f) = do
+      vc <- go ls c
       case vc of
-        VBool True  -> go t
-        VBool False -> go f
+        VBool True  -> go ls t
+        VBool False -> go ls f
         other       -> Left ("EIf expected VBool, got " ++ show other)
-    go (EClamp x lo hi) = do
-      vx  <- go x
-      vlo <- go lo
-      vhi <- go hi
+    go ls (EClamp x lo hi) = do
+      vx  <- go ls x
+      vlo <- go ls lo
+      vhi <- go ls hi
       m1  <- evalBinOp OpMax vx vlo
       evalBinOp OpMin m1 vhi
+    go ls (EMemRead nm ix) = arrRead "mem" (ecMems ctx) nm ls ix
+    go ls (ERomRead nm ix) = arrRead "rom" (ecRoms ctx) nm ls ix
+    go ls (ELocal nm) = maybe (Left ("Unbound local '" ++ nm ++ "'")) Right (Map.lookup nm ls)
+    go ls (EFold (KRange v lo hi) acc _ ini body) = do
+      a0 <- go ls ini
+      let loop !i !a
+            | i >= hi   = Right a
+            | otherwise = do
+                a' <- go (Map.insert acc a (Map.insert v (VI32 i) ls)) body
+                loop (i + 1) a'
+      loop lo a0
 
--- | Initial register state map for a 'KernelSpec'.
-kernelInitState :: KernelSpec -> Map String KVal
-kernelInitState spec = Map.fromList [ (krName r, krInit r) | r <- ksRegs spec ]
+    arrRead what tbl nm ls ix = do
+      vi <- go ls ix
+      arr <- maybe (Left ("Missing runtime " ++ what ++ " '" ++ nm ++ "'")) Right (Map.lookup nm tbl)
+      case vi of
+        VI32 i -> Right (readArr arr i)
+        other  -> Left (what ++ " '" ++ nm ++ "' index expected VI32, got " ++ show other)
+
+-- | Initial state (register inits and memory initialisers) of a 'KernelSpec'.
+kernelInitState :: KernelSpec -> KState
+kernelInitState spec = KState
+  { kstRegs = Map.fromList [ (krName r, krInit r) | r <- ksRegs spec ]
+  , kstMems = Map.fromList [ (kmName m, memInitVector m) | m <- ksMems spec ]
+  }
+
+memInitVector :: KMemDecl -> V.Vector KVal
+memInitVector m = case kmInit m of
+  KMemFill v  -> V.replicate (kmSize m) v
+  KMemList vs -> V.fromListN (kmSize m) vs
 
 -- | Execute one canonical two-phase synchronous tick on a validated 'KernelSpec'.
+--
+-- Wires, outputs, next-register values and every write port's
+-- @(en, idx, val)@ are evaluated against the previous state; the enabled
+-- in-bounds writes are then applied in declaration order (later writes to
+-- the same index win) together with the register commit.
 evalKernelStep
   :: KernelSpec
-  -> Map String KVal -- ^ Previous register state
+  -> KState          -- ^ Previous state
   -> Map String KVal -- ^ Current tick inputs
-  -> Either String (Map String KVal, Map String KVal) -- ^ @(nextRegs, outputs)@
-evalKernelStep spec prevRegs inputs = do
-  -- Phase 1: evaluate acyclic wires in topological order
-  wireVals <- foldM evalWire Map.empty (ksWires spec)
-  -- Phase 2a: compute outputs from inputs, prevRegs, and wires
-  outs <- foldM (evalOut wireVals) Map.empty (ksOutputs spec)
-  -- Phase 2b: compute next register values synchronously from inputs, prevRegs, and wires
-  nextRegs <- foldM (evalReg wireVals) Map.empty (ksRegs spec)
-  Right (nextRegs, outs)
+  -> Either String (KState, Map String KVal) -- ^ @(nextState, outputs)@
+evalKernelStep spec = step
   where
-    evalWire acc w = do
-      v <- evalExpr inputs prevRegs acc (kwExpr w)
+    romTbl = Map.fromList [ (kroName r, (V.fromList (kroValues r), kroDefault r)) | r <- ksRoms spec ]
+    memDefaults = Map.fromList [ (kmName m, kmDefault m) | m <- ksMems spec ]
+
+    step prev inputs = do
+      let ctx0 = EvalCtx
+            { ecInputs = inputs
+            , ecRegs   = kstRegs prev
+            , ecWires  = Map.empty
+            , ecMems   = Map.intersectionWith (,) (kstMems prev) memDefaults
+            , ecRoms   = romTbl
+            }
+      -- Phase 1: evaluate acyclic wires in topological order
+      wireVals <- foldM (evalWire ctx0) Map.empty (ksWires spec)
+      let ctx = ctx0 { ecWires = wireVals }
+          ev  = evalExpr ctx Map.empty
+      -- Phase 2a: compute outputs from inputs, prevRegs, and wires
+      outs <- foldM (\acc o -> (\v -> Map.insert (koName o) v acc) <$> ev (koExpr o)) Map.empty (ksOutputs spec)
+      -- Phase 2b: compute next register values synchronously from inputs, prevRegs, and wires
+      nextRegs <- foldM (\acc r -> (\v -> Map.insert (krName r) v acc) <$> ev (krNext r)) Map.empty (ksRegs spec)
+      -- Phase 2c: evaluate all write ports against the pre-tick state
+      writes <- concat <$> mapM (portWrites ctx) (ksWrites spec)
+      -- Phase 3: commit memory writes (declaration order, later wins) and registers
+      let perMemRev = Map.fromListWith (++) [ (m, [(i, v)]) | (m, i, v) <- writes ]
+          mems' = Map.mapWithKey
+                    (\nm vs -> case Map.lookup nm perMemRev of
+                                 Nothing -> vs
+                                 Just ws -> vs V.// reverse ws)
+                    (kstMems prev)
+      Right (KState nextRegs mems', outs)
+
+    evalWire ctx acc w = do
+      v <- evalExpr ctx { ecWires = acc } Map.empty (kwExpr w)
       Right (Map.insert (kwName w) v acc)
-    evalOut wv acc o = do
-      v <- evalExpr inputs prevRegs wv (koExpr o)
-      Right (Map.insert (koName o) v acc)
-    evalReg wv acc r = do
-      v <- evalExpr inputs prevRegs wv (krNext r)
-      Right (Map.insert (krName r) v acc)
+
+    portWrites ctx p = case kpRange p of
+      Nothing -> maybe [] pure <$> onePort ctx Map.empty p
+      Just (KRange v lo hi) ->
+        fmap concat . mapM (\i -> maybe [] pure <$> onePort ctx (Map.singleton v (VI32 (fromIntegral i))) p)
+          $ [toInteger lo .. toInteger hi - 1]
+
+    onePort ctx ls p = do
+      en <- evalExpr ctx ls (kpWhen p)
+      case en of
+        VBool False -> Right Nothing
+        VBool True  -> do
+          vi  <- evalExpr ctx ls (kpIdx p)
+          val <- evalExpr ctx ls (kpVal p)
+          case (vi, V.length . fst <$> Map.lookup (kpMem p) (ecMems ctx)) of
+            (VI32 i, Just n)
+              | i >= 0 && toInteger i < toInteger n -> Right (Just (kpMem p, fromIntegral i :: Int, val))
+              | otherwise -> Right Nothing
+            (VI32 _, Nothing) -> Left ("Missing runtime mem '" ++ kpMem p ++ "'")
+            (other, _) -> Left ("write port index expected VI32, got " ++ show other)
+        other -> Left ("write port enable expected VBool, got " ++ show other)
 
 -- | Execute a stream of input maps on a validated 'KernelSpec', returning the
--- final register state and all tick outputs.
+-- final state and all tick outputs.
 evalKernelStream
   :: KernelSpec
   -> [Map String KVal]
-  -> Either [String] (Map String KVal, [Map String KVal])
-evalKernelStream rawSpec inputs = do
-  spec <- validateKernel rawSpec
+  -> Either [String] (KState, [Map String KVal])
+evalKernelStream = evalKernelStreamWith defaultValidateOptions
+
+-- | 'evalKernelStream' validating with explicit 'KValidateOptions'.
+evalKernelStreamWith
+  :: KValidateOptions
+  -> KernelSpec
+  -> [Map String KVal]
+  -> Either [String] (KState, [Map String KVal])
+evalKernelStreamWith opts rawSpec inputs = do
+  spec <- validateKernelWith opts rawSpec
   let st0 = kernelInitState spec
-  case go spec st0 inputs [] of
+      stepF = evalKernelStep spec
+  case go stepF st0 inputs [] of
     Left err  -> Left [err]
     Right res -> Right res
   where
     go _ !st [] acc = Right (st, reverse acc)
-    go spec !st (x : xs) acc =
-      case evalKernelStep spec st x of
+    go stepF !st (x : xs) acc =
+      case stepF st x of
         Left err       -> Left err
-        Right (st', y) -> go spec st' xs (y : acc)
+        Right (st', y) -> go stepF st' xs (y : acc)
 
 -- | Lower a validated 'KernelSpec' directly into an explicit-state 'PSM'
 -- (bridging into "AFSM.Para", "AFSM.Verify", "AFSM.Rollback", etc.).
 kernelToPSM
   :: KernelSpec
-  -> Either [String] (PSM Identity (Map String KVal) (Map String KVal) (Map String KVal))
-kernelToPSM rawSpec = do
-  spec <- validateKernel rawSpec
+  -> Either [String] (PSM Identity KState (Map String KVal) (Map String KVal))
+kernelToPSM = kernelToPSMWith defaultValidateOptions
+
+-- | 'kernelToPSM' validating with explicit 'KValidateOptions'.
+kernelToPSMWith
+  :: KValidateOptions
+  -> KernelSpec
+  -> Either [String] (PSM Identity KState (Map String KVal) (Map String KVal))
+kernelToPSMWith opts rawSpec = do
+  spec <- validateKernelWith opts rawSpec
+  let stepF = evalKernelStep spec
   Right $ mkPSM
     (\st inpMap ->
-      case evalKernelStep spec st inpMap of
+      case stepF st inpMap of
         Left err  -> error ("AFSM.Kernel runtime error in '" ++ ksName spec ++ "': " ++ err)
         Right res -> pure res)
     (kernelInitState spec)
@@ -807,13 +1461,22 @@ kernelToPSM rawSpec = do
 -- | Lower a validated 'KernelSpec' directly into a JSON-snapshottable
 -- 'SnapCircuit' (immediately unlocking "AFSM.Verify", "AFSM.Trace",
 -- "AFSM.Debug.HTML", "AFSM.Migrate", "AFSM.Durable", and
--- "AFSM.Circuit.Concurrent").
+-- "AFSM.Circuit.Concurrent"). Snapshots include memory contents (see
+-- 'KState' for the JSON format).
 kernelToSnapCircuit
   :: KernelSpec
   -> Either [String] (SnapCircuit Identity (Map String KVal) (Map String KVal))
-kernelToSnapCircuit rawSpec = do
-  psm <- kernelToPSM rawSpec
+kernelToSnapCircuit = kernelToSnapCircuitWith defaultValidateOptions
+
+-- | 'kernelToSnapCircuit' validating with explicit 'KValidateOptions'.
+kernelToSnapCircuitWith
+  :: KValidateOptions
+  -> KernelSpec
+  -> Either [String] (SnapCircuit Identity (Map String KVal) (Map String KVal))
+kernelToSnapCircuitWith opts rawSpec = do
+  psm <- kernelToPSMWith opts rawSpec
   Right (snapComponent (ksName rawSpec) psm)
+
 
 --------------------------------------------------------------------------------
 -- Ergonomic Host-Haskell Expression Builders
@@ -904,3 +1567,31 @@ kClamp = EClamp
 
 kIf :: KExpr -> KExpr -> KExpr -> KExpr
 kIf = EIf
+
+-- | @kMem m idx@: previous-tick contents of memory @m@ at a 'KI32' index
+-- (out-of-bounds reads yield the memory's default).
+kMem :: String -> KExpr -> KExpr
+kMem = EMemRead
+
+-- | @kRom r idx@: constant ROM lookup (out-of-bounds reads yield the ROM's default).
+kRom :: String -> KExpr -> KExpr
+kRom = ERomRead
+
+-- | Reference to a scoped local (fold variable / accumulator or @forall@ variable).
+kLocal :: String -> KExpr
+kLocal = ELocal
+
+-- | @kFold i lo hi acc ty initE body@: @fold i in lo..hi with acc : ty = initE : body@.
+kFold :: String -> Int32 -> Int32 -> String -> KType -> KExpr -> KExpr -> KExpr
+kFold v lo hi acc ty = EFold (KRange v lo hi) acc ty
+
+-- | @kWrite m idx val en@: write port @write m[idx] <- val when en@.
+kWrite :: String -> KExpr -> KExpr -> KExpr -> KWritePort
+kWrite m idx val en = KWritePort { kpMem = m, kpRange = Nothing, kpIdx = idx, kpVal = val, kpWhen = en }
+
+-- | @kForallWrite i lo hi m idx val en@:
+-- @forall i in lo..hi: write m[idx] <- val when en@ (@idx@, @val@ and @en@
+-- may reference @kLocal i@).
+kForallWrite :: String -> Int32 -> Int32 -> String -> KExpr -> KExpr -> KExpr -> KWritePort
+kForallWrite v lo hi m idx val en =
+  KWritePort { kpMem = m, kpRange = Just (KRange v lo hi), kpIdx = idx, kpVal = val, kpWhen = en }

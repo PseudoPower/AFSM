@@ -16,7 +16,8 @@
 -- 'KernelSpec', so that kernels can be authored, generated, and consumed by
 -- non-Haskell tools (TypeScript / Python builders, LLMs, the @afsm@ CLI).
 --
--- The machine-readable JSON Schema lives in @schema/afsm-kernel-1.schema.json@.
+-- The machine-readable JSON Schemas live in @schema/afsm-kernel-1.schema.json@
+-- and @schema/afsm-kernel-2.schema.json@.
 --
 -- === Format overview (@\"afsm\": \"kernel/1\"@)
 --
@@ -49,11 +50,43 @@
 --   @\"$comment\"@), which are ignored everywhere.
 -- * Decoding is purely structural; call 'validateKernel' afterwards for
 --   identifier, typing, and acyclicity checks.
+--
+-- === Kernel IR v2 (@\"afsm\": \"kernel/2\"@): memories, ROMs, write ports, folds
+--
+-- A @\"kernel/2\"@ document may additionally contain the top-level sections
+-- @\"mems\"@, @\"roms\"@ and @\"writes\"@ and the v2 expressions below.
+-- The encoder emits @\"kernel/1\"@ for kernels using no v2 feature (so v1
+-- documents are unchanged) and @\"kernel/2\"@ otherwise; the decoder accepts
+-- both and rejects v2 constructs inside a @\"kernel/1\"@ document.
+--
+-- @
+--   \"mems\":   [ { \"name\": \"hist\", \"type\": \"i32\", \"size\": 8,
+--                 \"init\": { \"fill\": 0 }, \"default\": 0 } ],
+--   \"roms\":   [ { \"name\": \"sq\", \"type\": \"i64\", \"values\": [0, 1, 4, 9], \"default\": -1 } ],
+--   \"writes\": [ { \"mem\": \"hist\", \"idx\": e, \"val\": e, \"when\": e },
+--               { \"forall\": \"i\", \"from\": 0, \"to\": 8,
+--                 \"mem\": \"hist\", \"idx\": e, \"val\": e, \"when\": e } ]
+-- @
+--
+-- * __Array elements__ (@\"init\"@ lists, @{\"fill\": x}@, @\"values\"@,
+--   @\"default\"@) use a compact form determined by the declared element
+--   type: @true@ \/ @false@ (bool), integers (i32; i64 and fixed64 raw values,
+--   as decimal strings beyond @±(2^53 - 1)@), numbers or @{\"bits\": \"hex16\"}@
+--   (f64), constructor names or integer tags (enum). A full literal object
+--   (e.g. @{\"i64\": 5}@) is also accepted. @\"init\"@ is either a list of
+--   exactly @size@ elements or @{\"fill\": x}@. @\"init\"@ and @\"default\"@
+--   are optional (zero value, see 'kTypeZero'); so is a write port's
+--   @\"when\"@ (always enabled).
+-- * __v2 expressions__: @{\"mem\": m, \"idx\": e}@, @{\"rom\": r, \"idx\": e}@,
+--   @{\"local\": n}@ and
+--   @{\"fold\": \"i\", \"from\": lo, \"to\": hi, \"acc\": \"s\", \"type\": T, \"init\": e, \"body\": e}@.
 -----------------------------------------------------------------------------
 
 module AFSM.Kernel.JSON
   ( -- * Format version
     kernelIRVersion
+  , kernelIRVersions
+  , kernelIRVersionFor
     -- * Whole-kernel encoding / decoding
   , kernelSpecToValue
   , kernelSpecFromValue
@@ -68,6 +101,8 @@ module AFSM.Kernel.JSON
   , kValFromValue
   , kExprToValue
   , kExprFromValue
+  , kElemToValue
+  , kElemFromValue
     -- * Operator names
   , unOpName
   , binOpName
@@ -96,9 +131,20 @@ import Text.Read (readMaybe)
 
 import AFSM.Kernel
 
--- | Current Kernel JSON IR format tag (value of the top-level @\"afsm\"@ key).
+-- | Latest Kernel JSON IR format tag (value of the top-level @\"afsm\"@ key).
 kernelIRVersion :: T.Text
-kernelIRVersion = "kernel/1"
+kernelIRVersion = "kernel/2"
+
+-- | All format tags this build reads.
+kernelIRVersions :: [T.Text]
+kernelIRVersions = ["kernel/1", "kernel/2"]
+
+-- | Format tag the encoder emits for a kernel: @\"kernel/1\"@ unless the
+-- kernel uses a v2 feature ('kernelUsesV2').
+kernelIRVersionFor :: KernelSpec -> T.Text
+kernelIRVersionFor spec
+  | kernelUsesV2 spec = "kernel/2"
+  | otherwise         = "kernel/1"
 
 -- | Enum environment: enum name to constructor names (as in 'ksEnums').
 type EnumEnv = Map String [String]
@@ -372,10 +418,20 @@ kExprToValue env = go
     go (EBinOp op a b)   = obj [("op", str (binOpName op)), ("a", go a), ("b", go b)]
     go (EIf c t f)       = obj [("if", go c), ("then", go t), ("else", go f)]
     go (EClamp x lo hi)  = obj [("clamp", go x), ("lo", go lo), ("hi", go hi)]
+    go (EMemRead m ix)   = obj [("mem", str m), ("idx", go ix)]
+    go (ERomRead r ix)   = obj [("rom", str r), ("idx", go ix)]
+    go (ELocal nm)       = obj [("local", str nm)]
+    go (EFold (KRange v lo hi) acc t ini body) =
+      obj [ ("fold", str v), ("from", toJSON lo), ("to", toJSON hi), ("acc", str acc)
+          , ("type", kTypeToValue t), ("init", go ini), ("body", go body) ]
 
--- | Decode a 'KExpr'.
+-- | Decode a 'KExpr' (including the Kernel IR v2 expressions).
 kExprFromValue :: EnumEnv -> Value -> Decode KExpr
-kExprFromValue env = go
+kExprFromValue = kExprFromValueV True
+
+-- | Decode a 'KExpr'; the flag says whether v2 expressions are allowed.
+kExprFromValueV :: Bool -> EnumEnv -> Value -> Decode KExpr
+kExprFromValueV allowV2 env = go
   where
     go v = do
       o <- asObject "expression" v
@@ -383,6 +439,9 @@ kExprFromValue env = go
           one k ctor = do
             onlyKeys (k ++ " reference") [k] o
             ctor <$> (field "expression" k o >>= asString (k ++ " name"))
+          v2Only k = when (not allowV2 && k `elem` ks) $
+            Left ("the " ++ show k ++ " expression requires \"afsm\": \"kernel/2\"")
+      mapM_ v2Only ["mem", "rom", "local", "fold"]
       case () of
         _ | "lit" `elem` ks -> do
               onlyKeys "literal expression" ["lit"] o
@@ -410,18 +469,85 @@ kExprFromValue env = go
                   sc <- field "fixedMulSat" "scale" o >>= boundedFrom "fixedMulSat scale"
                   EBinOp (OpFixedMulSat sc) <$> sub "a" o <*> sub "b" o
                 _ -> Left ("unknown operator " ++ show opName)
+          | "mem" `elem` ks -> do
+              onlyKeys "mem read expression" ["mem", "idx"] o
+              EMemRead <$> (field "mem read" "mem" o >>= asString "mem name") <*> sub "idx" o
+          | "rom" `elem` ks -> do
+              onlyKeys "rom read expression" ["rom", "idx"] o
+              ERomRead <$> (field "rom read" "rom" o >>= asString "rom name") <*> sub "idx" o
+          | "local" `elem` ks -> one "local" ELocal
+          | "fold" `elem` ks -> do
+              onlyKeys "fold expression" ["fold", "from", "to", "acc", "type", "init", "body"] o
+              rng <- rangeFromObject "fold" "fold" o
+              withCtx ("fold " ++ show (krgVar rng)) $ do
+                acc <- field "fold" "acc" o >>= asString "fold accumulator name"
+                t   <- withCtx "type" (field "fold" "type" o >>= kTypeFromValue env)
+                EFold rng acc t <$> sub "init" o <*> sub "body" o
           | otherwise -> Left ("unrecognised expression object with keys " ++ show ks)
 
     sub k o = withCtx k (field "expression" k o >>= go)
+
+-- | Decode a static range @{varKey: \"i\", \"from\": lo, \"to\": hi}@.
+rangeFromObject :: String -> String -> Aeson.Object -> Decode KRange
+rangeFromObject what varKey o = do
+  v  <- field what varKey o >>= asString (what ++ " loop variable")
+  lo <- field what "from" o >>= boundedFrom (what ++ " \"from\" bound")
+  hi <- field what "to" o >>= boundedFrom (what ++ " \"to\" bound")
+  Right (KRange v lo hi)
+
+--------------------------------------------------------------------------------
+-- Array elements (Kernel IR v2)
+--------------------------------------------------------------------------------
+
+-- | Encode an array element in the compact form of its declared element
+-- type (falling back to a full literal object if the value does not have
+-- that type).
+kElemToValue :: EnumEnv -> KType -> KVal -> Value
+kElemToValue _ KBool (VBool b) = Bool b
+kElemToValue _ KI32 (VI32 n) = toJSON n
+kElemToValue _ KI64 (VI64 n) = int64ToValue n
+kElemToValue _ (KFixed64 sc) (VFixed64 sc' raw) | sc == sc' = int64ToValue raw
+kElemToValue _ KF64 (VF64 d)
+  | isNaN d || isInfinite d || isNegativeZero d = obj [("bits", str (hex16 (castDoubleToWord64 d)))]
+  | otherwise = toJSON d
+kElemToValue env (KEnum nm _) (VEnum nm' tag)
+  | nm == nm' = case Map.lookup nm env of
+      Just ctors | tag >= 0, fromIntegral tag < length ctors -> str (ctors !! fromIntegral tag)
+      _ -> toJSON tag
+kElemToValue env _ v = kValToValue env v
+
+-- | Decode an array element of the given declared element type (compact
+-- form or full literal object).
+kElemFromValue :: EnumEnv -> KType -> Value -> Decode KVal
+kElemFromValue env t v = case (t, v) of
+  (KF64, Object o) | realKeys o == ["bits"] -> do
+    hx <- field "f64 element" "bits" o >>= asString "f64 bits"
+    case readHex hx of
+      [(w, "")] | length hx <= 16 -> Right (VF64 (castWord64ToDouble w))
+      _ -> Left ("invalid f64 bits hex string " ++ show hx)
+  (_, Object _) -> kValFromValue env v
+  (KBool, _) -> VBool <$> asBool "bool element" v
+  (KI32, _) -> VI32 <$> boundedFrom "i32 element" v
+  (KI64, _) -> VI64 <$> boundedFrom "i64 element" v
+  (KFixed64 sc, _) -> VFixed64 sc <$> boundedFrom "fixed64 raw element" v
+  (KF64, Number s) -> Right (VF64 (sciToDouble s))
+  (KF64, _) -> Left ("expected number or {\"bits\": hex} for f64 element, got " ++ describe v)
+  (KEnum nm _, String c) -> case Map.lookup nm env of
+    Nothing    -> Left ("enum element refers to undeclared enum " ++ show nm)
+    Just ctors -> case elemIndex (T.unpack c) ctors of
+      Just i  -> Right (VEnum nm (fromIntegral i))
+      Nothing -> Left ("enum " ++ show nm ++ " has no constructor " ++ show c ++ " (constructors: " ++ show ctors ++ ")")
+  (KEnum nm _, _) -> VEnum nm <$> boundedFrom "enum tag element" v
 
 --------------------------------------------------------------------------------
 -- Whole kernel
 --------------------------------------------------------------------------------
 
--- | Encode a 'KernelSpec' as a Kernel JSON IR document.
+-- | Encode a 'KernelSpec' as a Kernel JSON IR document (@\"kernel/1\"@ for
+-- v1 kernels, @\"kernel/2\"@ otherwise; see 'kernelIRVersionFor').
 kernelSpecToValue :: KernelSpec -> Value
-kernelSpecToValue spec = obj
-  [ ("afsm",    String kernelIRVersion)
+kernelSpecToValue spec = obj $
+  [ ("afsm",    String (kernelIRVersionFor spec))
   , ("name",    str (ksName spec))
   , ("enums",   toJSON [ obj [("name", str nm), ("ctors", toJSON ctors)] | (nm, ctors) <- ksEnums spec ])
   , ("inputs",  toJSON [ obj [("name", str (kfName f)), ("type", kTypeToValue (kfType f))] | f <- ksInputs spec ])
@@ -435,17 +561,44 @@ kernelSpecToValue spec = obj
                              , ("expr", kExprToValue env (koExpr o)) ]
                        | o <- ksOutputs spec ])
   ]
+  ++ (if not (kernelUsesV2 spec) then [] else
+  [ ("mems",    toJSON [ obj [ ("name", str (kmName m)), ("type", kTypeToValue (kmType m))
+                             , ("size", toJSON (kmSize m))
+                             , ("init", case kmInit m of
+                                          KMemFill x  -> obj [("fill", el (kmType m) x)]
+                                          KMemList xs -> toJSON (map (el (kmType m)) xs))
+                             , ("default", el (kmType m) (kmDefault m)) ]
+                       | m <- ksMems spec ])
+  , ("roms",    toJSON [ obj [ ("name", str (kroName r)), ("type", kTypeToValue (kroType r))
+                             , ("values", toJSON (map (el (kroType r)) (kroValues r)))
+                             , ("default", el (kroType r) (kroDefault r)) ]
+                       | r <- ksRoms spec ])
+  , ("writes",  toJSON [ obj ( (case kpRange p of
+                                  Nothing -> []
+                                  Just (KRange v lo hi) -> [("forall", str v), ("from", toJSON lo), ("to", toJSON hi)])
+                             ++ [ ("mem", str (kpMem p)), ("idx", kExprToValue env (kpIdx p))
+                                , ("val", kExprToValue env (kpVal p)), ("when", kExprToValue env (kpWhen p)) ])
+                       | p <- ksWrites spec ])
+  ])
   where
     env = Map.fromList (ksEnums spec)
+    el  = kElemToValue env
 
 -- | Decode a Kernel JSON IR document (structural only; see 'validateKernel').
 kernelSpecFromValue :: Value -> Decode KernelSpec
 kernelSpecFromValue v = do
   o <- asObject "kernel document" v
-  onlyKeys "kernel document" ["afsm", "name", "enums", "inputs", "regs", "wires", "outputs"] o
   ver <- field "kernel document" "afsm" o >>= asString "\"afsm\" version tag"
-  when (T.pack ver /= kernelIRVersion) $
-    Left ("unsupported Kernel JSON IR version " ++ show ver ++ " (this build reads " ++ show kernelIRVersion ++ ")")
+  when (T.pack ver `notElem` kernelIRVersions) $
+    Left ("unsupported Kernel JSON IR version " ++ show ver ++ " (this build reads " ++ show kernelIRVersions ++ ")")
+  let v2 = ver /= "kernel/1"
+      v1Keys = ["afsm", "name", "enums", "inputs", "regs", "wires", "outputs"]
+      v2Keys = ["mems", "roms", "writes"]
+  case [ k | k <- v2Keys, hasKey k o ] of
+    (k : _) | not v2 -> Left ("section " ++ show k ++ " requires \"afsm\": \"kernel/2\" (document declares \"kernel/1\")")
+    _ -> Right ()
+  onlyKeys "kernel document" (v1Keys ++ v2Keys) o
+  let exprFrom = kExprFromValueV v2
   name <- field "kernel document" "name" o >>= asString "kernel name"
   enums <- withCtx "enums" $ listOf "enums" o $ \i e -> withCtx ("#" ++ show i) $ do
     eo <- asObject "enum declaration" e
@@ -465,14 +618,45 @@ kernelSpecFromValue v = do
     Right (KField nm ty)
   regs <- listOf "regs" o $ \i x -> decl "register" i x ["name", "type", "init", "next"] $ \d nm ty -> do
     ini <- withCtx "init" (field "register" "init" d >>= kValFromValue env)
-    nxt <- withCtx "next" (field "register" "next" d >>= kExprFromValue env)
+    nxt <- withCtx "next" (field "register" "next" d >>= exprFrom env)
     Right (KRegDecl nm ty ini nxt)
   wires <- listOf "wires" o $ \i x -> decl "wire" i x ["name", "type", "expr"] $ \d nm ty -> do
-    e <- withCtx "expr" (field "wire" "expr" d >>= kExprFromValue env)
+    e <- withCtx "expr" (field "wire" "expr" d >>= exprFrom env)
     Right (KWireDecl nm ty e)
   outputs <- listOf "outputs" o $ \i x -> decl "output" i x ["name", "type", "expr"] $ \d nm ty -> do
-    e <- withCtx "expr" (field "output" "expr" d >>= kExprFromValue env)
+    e <- withCtx "expr" (field "output" "expr" d >>= exprFrom env)
     Right (KOutDecl nm ty e)
+  mems <- listOf "mems" o $ \i x -> decl "mem" i x ["name", "type", "size", "init", "default"] $ \d nm ty -> do
+    size <- withCtx "size" (field "mem" "size" d >>= boundedFrom "mem size")
+    ini <- withCtx "init" $ case optField "init" d of
+      Nothing -> Right (KMemFill (kTypeZero ty))
+      Just (Object io) -> do
+        onlyKeys "mem init" ["fill"] io
+        KMemFill <$> (field "mem init" "fill" io >>= kElemFromValue env ty)
+      Just a -> do
+        xs <- asArray "mem init (list of elements or {\"fill\": x})" a
+        KMemList <$> forM (zip [0 :: Int ..] xs) (\(k, x') -> withCtx ("#" ++ show k) (kElemFromValue env ty x'))
+    dflt <- withCtx "default" $ maybe (Right (kTypeZero ty)) (kElemFromValue env ty) (optField "default" d)
+    Right (KMemDecl nm ty size ini dflt)
+  roms <- listOf "roms" o $ \i x -> decl "rom" i x ["name", "type", "values", "default"] $ \d nm ty -> do
+    xs <- withCtx "values" (field "rom" "values" d >>= asArray "rom values")
+    vals <- withCtx "values" $ forM (zip [0 :: Int ..] xs) (\(k, x') -> withCtx ("#" ++ show k) (kElemFromValue env ty x'))
+    dflt <- withCtx "default" $ maybe (Right (kTypeZero ty)) (kElemFromValue env ty) (optField "default" d)
+    Right (KRomDecl nm ty vals dflt)
+  writes <- listOf "writes" o $ \i x -> withCtx ("write #" ++ show i) $ do
+    d <- asObject "write port" x
+    onlyKeys "write port" ["forall", "from", "to", "mem", "idx", "val", "when"] d
+    rng <- if hasKey "forall" d
+             then Just <$> rangeFromObject "forall write port" "forall" d
+             else do
+               when (hasKey "from" d || hasKey "to" d) $
+                 Left "\"from\" / \"to\" are only allowed together with \"forall\""
+               Right Nothing
+    m <- field "write port" "mem" d >>= asString "write port mem name"
+    idx <- withCtx "idx" (field "write port" "idx" d >>= exprFrom env)
+    val <- withCtx "val" (field "write port" "val" d >>= exprFrom env)
+    en <- withCtx "when" $ maybe (Right (ELit (VBool True))) (exprFrom env) (optField "when" d)
+    Right (KWritePort m rng idx val en)
   Right KernelSpec
     { ksName    = name
     , ksEnums   = enums
@@ -480,6 +664,9 @@ kernelSpecFromValue v = do
     , ksRegs    = regs
     , ksWires   = wires
     , ksOutputs = outputs
+    , ksMems    = mems
+    , ksRoms    = roms
+    , ksWrites  = writes
     }
   where
     -- Missing list sections default to empty.
@@ -504,8 +691,10 @@ encodeKernelJSONPretty spec =
       , AP.confCompare = AP.keyOrder keyOrderList <> compare
       }
     keyOrderList =
-      [ "afsm", "name", "enums", "inputs", "regs", "wires", "outputs"
-      , "type", "init", "next", "expr", "ctors"
+      [ "afsm", "name", "enums", "inputs", "regs", "wires", "outputs", "mems", "roms", "writes"
+      , "forall", "fold", "from", "to", "acc", "mem", "rom", "local"
+      , "type", "size", "init", "values", "default", "next", "expr", "ctors"
+      , "idx", "val", "when", "body", "fill"
       , "op", "scale", "x", "a", "b", "if", "then", "else", "clamp", "lo", "hi"
       , "enum", "ctor", "tag", "fixed64"
       ]

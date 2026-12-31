@@ -20,15 +20,34 @@
 -- * Uses explicit @.wrapping_*@ / @.saturating_*@ / total division / exact
 --   @i128@ fixed-point multiplication — never panics in debug or release
 --   mode on any input bit pattern.
+--
+-- === Kernel IR v2 (memories, ROMs, write ports, folds)
+--
+-- * Memories are @[T; N]@ fields of @State@ (still @Copy@, so snapshots stay
+--   O(1) value copies); ROMs are @static@ arrays.
+-- * Every read and write is total and panic-free: @afsm_rd@ uses
+--   @slice::get@ with the declared default, @afsm_wr@ uses @slice::get_mut@
+--   and drops out-of-bounds writes. No slice indexing operator is emitted.
+-- * Folds become inline blocks with a @for@ loop over a static @i32@ range;
+--   @forall@ write ports become loops (evaluated in the commit loop itself,
+--   or precomputed into a stack buffer of @hi - lo@ entries when they read a
+--   memory written by themselves or an earlier port, see 'kernelWriteModes').
+-- * With 'roDeriveSerde', memories are limited to 32 elements (serde's
+--   built-in array support).
+-- * Output for kernels without v2 features is unchanged.
 -----------------------------------------------------------------------------
 
 module AFSM.Codegen.Rust
   ( RustOptions(..)
   , defaultRustOptions
   , emitRust
+  , emitRustWithValidation
   ) where
 
 import Data.Int (Int32, Int64)
+import Data.List (intercalate)
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Float (castDoubleToWord64)
 import Numeric (showHex)
@@ -53,8 +72,17 @@ defaultRustOptions = RustOptions
 
 -- | Validate and compile a 'KernelSpec' into a self-contained Rust module.
 emitRust :: RustOptions -> KernelSpec -> Either [String] String
-emitRust opts rawSpec = do
-  spec <- validateKernel rawSpec
+emitRust = emitRustWithValidation defaultValidateOptions
+
+-- | 'emitRust' validating with explicit 'KValidateOptions' (e.g. to raise the
+-- state size cap for kernels with large memories).
+emitRustWithValidation :: KValidateOptions -> RustOptions -> KernelSpec -> Either [String] String
+emitRustWithValidation vopts opts rawSpec = do
+  spec <- validateKernelWith vopts rawSpec
+  case [ m | m <- ksMems spec, roDeriveSerde opts, kmSize m > 32 ] of
+    (m : _) -> Left [ "Rust codegen: roDeriveSerde supports memories of at most 32 elements (serde array limit); mem '"
+                      ++ kmName m ++ "' has " ++ show (kmSize m) ]
+    [] -> Right ()
   let name      = ksName spec
       derives   = if roDeriveSerde opts
                     then "#[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]"
@@ -66,8 +94,16 @@ emitRust opts rawSpec = do
   wireLines <- mapM (renderWire spec) (ksWires spec)
   outLines  <- mapM (renderOut spec) (ksOutputs spec)
   regLines  <- mapM (renderRegNext spec) (ksRegs spec)
-  let initFields = [ "            " ++ krName r ++ ": " ++ renderLit spec (krInit r) ++ "," | r <- ksRegs spec ]
+  ports     <- mapM (renderPort spec) (zip3 [0 :: Int ..] (kernelWriteModes spec) (ksWrites spec))
+  let v2 = kernelUsesV2 spec
+      portEvalLines   = concatMap fst ports
+      portCommitLines = concatMap snd ports
+      initFields = [ "            " ++ krName r ++ ": " ++ renderLit spec (krInit r) ++ "," | r <- ksRegs spec ]
+                   ++ [ "            " ++ kmName m ++ ": " ++ memInitExpr spec m ++ "," | m <- ksMems spec ]
       stateFields = [ "    pub " ++ krName r ++ ": " ++ rustType (krType r) ++ "," | r <- ksRegs spec ]
+                    ++ [ "    pub " ++ kmName m ++ ": [" ++ rustType (kmType m) ++ "; " ++ show (kmSize m) ++ "]," | m <- ksMems spec ]
+      tables = concatMap (romTable spec) (ksRoms spec)
+               ++ concat [ staticTable spec (kmType m) ("afsm_init_" ++ kmName m) vs | m <- ksMems spec, KMemList vs <- [kmInit m] ]
       inFields    = [ "    pub " ++ kfName f ++ ": " ++ rustType (kfType f) ++ "," | f <- ksInputs spec ]
       outFields   = [ "    pub " ++ koName o ++ ": " ++ rustType (koType o) ++ "," | o <- ksOutputs spec ]
       nextFields  = [ "            " ++ krName r ++ ": next_" ++ krName r ++ "," | r <- ksRegs spec ]
@@ -129,7 +165,7 @@ emitRust opts rawSpec = do
        , "    pub fn step(&mut self, " ++ inParam ++ ": &Input) -> Output {"
        , "        let st = &self.state;"
        ]
-    ++ [ "        let _ = st;" | null (ksRegs spec) ]
+    ++ [ "        let _ = st;" | null (ksRegs spec) || v2 ]
     ++ (if null wireLines then [] else ["        // Phase 1: acyclic combinational wires"] ++ wireLines)
     ++ [ "        // Phase 2a: outputs"
        , "        let out = Output {"
@@ -137,12 +173,17 @@ emitRust opts rawSpec = do
     ++ outLines
     ++ [ "        };" ]
     ++ (if null regLines then [] else ["        // Phase 2b: synchronous next-register values"] ++ regLines)
-    ++ [ "        // Phase 2c: atomic state commit"
-       , "        self.state = State {"
-       ]
-    ++ nextFields
-    ++ [ "        };"
-       , "        out"
+    ++ (if null portEvalLines then [] else ["        // Phase 2b': write-port enables / indices / values (pre-tick state)"] ++ portEvalLines)
+    ++ (if null portCommitLines then [] else ["        // Phase 2c': memory write commit (declaration order, later writes win)"] ++ portCommitLines)
+    ++ (if not v2
+          then [ "        // Phase 2c: atomic state commit"
+               , "        self.state = State {"
+               ]
+               ++ nextFields
+               ++ [ "        };" ]
+          else [ "        // Phase 2c: atomic register commit" | not (null (ksRegs spec)) ]
+               ++ [ "        self.state." ++ krName r ++ " = next_" ++ krName r ++ ";" | r <- ksRegs spec ])
+    ++ [ "        out"
        , "    }"
        , "}"
        , ""
@@ -154,6 +195,8 @@ emitRust opts rawSpec = do
        , ""
        , rustRuntimeHelpers
        ]
+    ++ (if v2 then [rustArrayHelpers] else [])
+    ++ tables
 
 renderEnum :: String -> (String, [String]) -> String
 renderEnum enumDer (eName, ctors) =
@@ -236,9 +279,14 @@ showHexWord64 w =
   in pad ++ h
 
 renderExpr :: KernelSpec -> KExpr -> Either [String] String
-renderExpr spec = go
+renderExpr spec = renderExprIn spec Map.empty
+
+-- | Render an expression with the given scoped locals (fold / forall
+-- variables) in scope.
+renderExprIn :: KernelSpec -> Map.Map String KType -> KExpr -> Either [String] String
+renderExprIn spec locals = go
   where
-    infer e = case typecheckExpr spec e of
+    infer e = case typecheckExprWith spec locals e of
       Left err -> Left [err]
       Right t  -> Right t
 
@@ -327,6 +375,134 @@ renderExpr spec = go
       Right ("(if " ++ ec ++ " { " ++ et ++ " } else { " ++ ef ++ " })")
 
     go (EClamp x lo hi) = go (EBinOp OpMin (EBinOp OpMax x lo) hi)
+
+    go (EMemRead m ix) = do
+      ei <- go ix
+      dflt <- maybe (Left ["Rust codegen: unknown mem '" ++ m ++ "'"]) Right
+                (lookup m [ (kmName md, kmDefault md) | md <- ksMems spec ])
+      Right ("afsm_rd(&st." ++ m ++ ", " ++ ei ++ ", " ++ renderLit spec dflt ++ ")")
+    go (ERomRead r ix) = do
+      ei <- go ix
+      dflt <- maybe (Left ["Rust codegen: unknown rom '" ++ r ++ "'"]) Right
+                (lookup r [ (kroName rd, kroDefault rd) | rd <- ksRoms spec ])
+      Right ("afsm_rd(&afsm_rom_" ++ r ++ ", " ++ ei ++ ", " ++ renderLit spec dflt ++ ")")
+    go (ELocal nm) = Right ("l_" ++ nm)
+    go (EFold (KRange v lo hi) acc accT ini body) = do
+      eInit <- go ini
+      eBody <- renderExprIn spec (Map.insert acc accT (Map.insert v KI32 locals)) body
+      let usesVar = Set.member v (exprFreeLocals body)
+      Right ("{ let mut l_" ++ acc ++ ": " ++ rustType accT ++ " = " ++ eInit ++ "; for l_" ++ v
+             ++ " in " ++ rustI32Lit lo ++ ".." ++ rustI32Lit hi ++ " { "
+             ++ (if usesVar then "" else "let _ = l_" ++ v ++ "; ")
+             ++ "l_" ++ acc ++ " = " ++ eBody ++ "; } l_" ++ acc ++ " }")
+
+--------------------------------------------------------------------------------
+-- Kernel IR v2: memories, ROMs and write ports
+--------------------------------------------------------------------------------
+
+-- | Initialiser expression of a memory field.
+memInitExpr :: KernelSpec -> KMemDecl -> String
+memInitExpr spec m = case kmInit m of
+  KMemFill v -> "[" ++ renderLit spec v ++ "; " ++ show (kmSize m) ++ "]"
+  KMemList _ -> "afsm_init_" ++ kmName m
+
+staticTable :: KernelSpec -> KType -> String -> [KVal] -> [String]
+staticTable spec t nm vals =
+  [ "#[allow(non_upper_case_globals)]"
+  , "static " ++ nm ++ ": [" ++ rustType t ++ "; " ++ show (length vals) ++ "] = ["
+  ]
+  ++ [ "    " ++ intercalate ", " (map (renderLit spec) chunk) ++ "," | chunk <- chunksOf 8 vals ]
+  ++ [ "];", "" ]
+
+romTable :: KernelSpec -> KRomDecl -> [String]
+romTable spec r = staticTable spec (kroType r) ("afsm_rom_" ++ kroName r) (kroValues r)
+
+chunksOf :: Int -> [a] -> [[a]]
+chunksOf _ [] = []
+chunksOf n xs = let (a, b) = splitAt n xs in a : chunksOf n b
+
+-- | Lines evaluating (phase 2b') and committing (phase 2c') one write port.
+renderPort :: KernelSpec -> (Int, KWriteMode, KWritePort) -> Either [String] ([String], [String])
+renderPort spec (portNo, mode, p) = do
+  m <- case [ md | md <- ksMems spec, kmName md == kpMem p ] of
+         (md : _) -> Right md
+         []       -> Left ["Rust codegen: unknown mem '" ++ kpMem p ++ "'"]
+  let t   = rustType (kmType m)
+      tgt = "&mut self.state." ++ kmName m
+  case (mode, kpRange p) of
+    (_, Nothing) -> do
+      en  <- renderExpr spec (kpWhen p)
+      idx <- renderExpr spec (kpIdx p)
+      val <- renderExpr spec (kpVal p)
+      let wp = "wp" ++ show portNo
+      Right ( [ "        let " ++ wp ++ "_en: bool = " ++ en ++ ";"
+              , "        let " ++ wp ++ "_idx: i32 = " ++ idx ++ ";"
+              , "        let " ++ wp ++ "_val: " ++ t ++ " = " ++ val ++ ";"
+              ]
+            , [ "        if " ++ wp ++ "_en { afsm_wr(" ++ tgt ++ ", " ++ wp ++ "_idx, " ++ wp ++ "_val); }" ] )
+    (_, Just (KRange _ lo hi)) | lo >= hi -> Right ([], [])
+    (WriteLoopBuffered, Just (KRange v lo hi)) -> do
+      let locals = Map.singleton v KI32
+          len = toInteger hi - toInteger lo
+          wp = "wp" ++ show portNo
+          lv = "l_" ++ v
+      en  <- renderExprIn spec locals (kpWhen p)
+      idx <- renderExprIn spec locals (kpIdx p)
+      val <- renderExprIn spec locals (kpVal p)
+      Right ( [ "        let mut " ++ wp ++ ": [(bool, i32, " ++ t ++ "); " ++ show len ++ "] = [(false, 0i32, "
+                  ++ renderLit spec (kTypeZero (kmType m)) ++ "); " ++ show len ++ "];"
+              , "        for (afsm_e, " ++ lv ++ ") in " ++ wp ++ ".iter_mut().zip(" ++ rustI32Lit lo ++ ".." ++ rustI32Lit hi ++ ") {"
+              , "            let _ = " ++ lv ++ ";"
+              , "            *afsm_e = (" ++ en ++ ", " ++ idx ++ ", " ++ val ++ ");"
+              , "        }"
+              ]
+            , [ "        for afsm_e in " ++ wp ++ ".iter() {"
+              , "            if afsm_e.0 { afsm_wr(" ++ tgt ++ ", afsm_e.1, afsm_e.2); }"
+              , "        }"
+              ] )
+    (_, Just (KRange v lo hi)) -> do
+      let locals = Map.singleton v KI32
+          lv = "l_" ++ v
+      en  <- renderExprIn spec locals (kpWhen p)
+      idx <- renderExprIn spec locals (kpIdx p)
+      val <- renderExprIn spec locals (kpVal p)
+      Right ( []
+            , [ "        for " ++ lv ++ " in " ++ rustI32Lit lo ++ ".." ++ rustI32Lit hi ++ " {"
+              , "            let _ = " ++ lv ++ ";"
+              , "            let st = &self.state;"
+              , "            let _ = st;"
+              , "            let afsm_en: bool = " ++ en ++ ";"
+              , "            if afsm_en {"
+              , "                let afsm_ix: i32 = " ++ idx ++ ";"
+              , "                let afsm_v: " ++ t ++ " = " ++ val ++ ";"
+              , "                afsm_wr(" ++ tgt ++ ", afsm_ix, afsm_v);"
+              , "            }"
+              , "        }"
+              ] )
+
+rustArrayHelpers :: String
+rustArrayHelpers = unlines
+  [ "#[inline]"
+  , "fn afsm_rd<T: Copy>(a: &[T], i: i32, d: T) -> T {"
+  , "    if i < 0 {"
+  , "        d"
+  , "    } else {"
+  , "        match a.get(i as usize) {"
+  , "            Some(v) => *v,"
+  , "            None => d,"
+  , "        }"
+  , "    }"
+  , "}"
+  , ""
+  , "#[inline]"
+  , "fn afsm_wr<T: Copy>(a: &mut [T], i: i32, v: T) {"
+  , "    if i >= 0 {"
+  , "        if let Some(x) = a.get_mut(i as usize) {"
+  , "            *x = v;"
+  , "        }"
+  , "    }"
+  , "}"
+  ]
 
 --------------------------------------------------------------------------------
 -- Zero-Panic Rust Helpers (no_std compatible)
