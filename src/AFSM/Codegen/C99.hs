@@ -40,7 +40,30 @@
 -- * lowers variable 64-bit shifts to 32-bit half-word shifts
 --   (no @__ashldi3@ / @__lshrdi3@ / @__ashrdi3@);
 -- * converts @int64_t@ to @double@ via two exact 32-bit halves and a single
---   correctly rounded addition (no @__floatdidf@), preserving bit-exactness.
+--   correctly rounded addition (no @__floatdidf@), preserving bit-exactness;
+-- * performs every loop store into memories (initialisation, @forall@ write
+--   ports) through @volatile@ pointers so GCC's loop-idiom recognition cannot
+--   synthesise @memset@ / @memcpy@ calls at any optimisation level.
+--
+-- === Kernel IR v2 (memories, ROMs, write ports, folds)
+--
+-- * Each memory @mem m : T[N]@ is a field @T m[N];@ of @\<Name\>_State@
+--   (after the registers), so the state stays a flat POD snapshot. Reads go
+--   through a total helper @afsm_mem_rd_m(st, i)@ returning the declared
+--   default when @i@ is out of bounds.
+-- * ROMs are file-scope @static const@ tables (@f64@ tables hold IEEE-754
+--   bit patterns) read through @afsm_rom_rd_r(i)@.
+-- * Folds compile to @static@ helper functions (one per fold, taking the
+--   state, the inputs and the free wires / locals as parameters) containing
+--   a plain @for@ loop, so nested folds and laziness under @?:@ are preserved.
+-- * Write ports: single ports are evaluated into @const@ temporaries
+--   (@wpK_en@, @wpK_idx@, @wpK_val@) before any state is modified; a
+--   @forall@ port is either evaluated directly inside its commit loop (when it
+--   reads no memory written by itself or an earlier port, see
+--   'kernelWriteModes') or precomputed into a stack buffer of @hi - lo@
+--   entries. Memory writes commit in declaration order, then registers.
+-- * Hosted output for kernels without v2 features is byte-identical to the
+--   previous generator.
 -----------------------------------------------------------------------------
 
 module AFSM.Codegen.C99
@@ -50,10 +73,18 @@ module AFSM.Codegen.C99
   , freestandingC99Options
   , emitC99
   , emitC99With
+  , emitC99WithValidation
   ) where
 
+import Control.Monad (zipWithM)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.State.Strict (StateT, runStateT, get, put)
 import Data.Char (toLower, toUpper)
 import Data.Int (Int32, Int64)
+import Data.List (intercalate)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Float (castDoubleToWord64)
 import Numeric (showHex)
@@ -90,8 +121,13 @@ emitC99 = emitC99With defaultC99Options
 
 -- | Validate and compile a 'KernelSpec' into ISO C99 with explicit 'C99Options'.
 emitC99With :: C99Options -> KernelSpec -> Either [String] C99Output
-emitC99With opts rawSpec = do
-  spec <- validateKernel rawSpec
+emitC99With = emitC99WithValidation defaultValidateOptions
+
+-- | 'emitC99With' validating with explicit 'KValidateOptions' (e.g. to raise
+-- the state size cap for kernels with large memories).
+emitC99WithValidation :: KValidateOptions -> C99Options -> KernelSpec -> Either [String] C99Output
+emitC99WithValidation vopts opts rawSpec = do
+  spec <- validateKernelWith vopts rawSpec
   let name      = ksName spec
       lowerName = map toLower name
       upperName = map toUpper name
@@ -115,9 +151,10 @@ renderHeader spec name lowerName upperName =
   let guardName = "AFSM_KERNEL_" ++ upperName ++ "_H"
       enumsBlock = concatMap (renderEnum name) (ksEnums spec)
       stateFields =
-        if null (ksRegs spec)
+        if null (ksRegs spec) && null (ksMems spec)
           then ["  uint8_t _unused;"]
           else [ "  " ++ cType name (krType r) ++ " " ++ krName r ++ ";" | r <- ksRegs spec ]
+               ++ [ "  " ++ cType name (kmType m) ++ " " ++ kmName m ++ "[" ++ show (kmSize m) ++ "];" | m <- ksMems spec ]
       inFields =
         if null (ksInputs spec)
           then ["  uint8_t _unused;"]
@@ -189,15 +226,41 @@ cType k (KEnum eName _) = k ++ "_" ++ eName
 -- Source Generation
 --------------------------------------------------------------------------------
 
+-- | Code generation monad: fresh fold helper names and accumulated helper
+-- function definitions (in dependency order, reversed).
+data CGState = CGState
+  { cgNextFold :: !Int
+  , cgHelpers  :: [String]
+  }
+
+type CG = StateT CGState (Either [String])
+
+-- | Expression rendering context.
+data Ctx = Ctx
+  { cxOpts   :: !C99Options
+  , cxSpec   :: !KernelSpec
+  , cxName   :: !String
+  , cxLocals :: !(Map String KType)
+  }
+
+cgFail :: [String] -> CG a
+cgFail = lift . Left
+
 renderSource :: C99Options -> KernelSpec -> String -> String -> String -> Either [String] String
 renderSource opts spec name lowerName hName = do
-  wireLines <- mapM (renderWire opts spec name) (ksWires spec)
-  outLines  <- mapM (renderOut opts spec name) (ksOutputs spec)
-  regLines  <- mapM (renderRegNext opts spec name) (ksRegs spec)
+  let ctx0 = Ctx opts spec name Map.empty
+      gen = do
+        wl <- mapM (renderWire ctx0) (ksWires spec)
+        ol <- mapM (renderOut ctx0) (ksOutputs spec)
+        rl <- mapM (renderRegNext ctx0) (ksRegs spec)
+        ports <- zipWithM (renderPort ctx0) [0 :: Int ..] (zip (kernelWriteModes spec) (ksWrites spec))
+        pure (wl, ol, rl, concatMap fst ports, concatMap snd ports)
+  ((wireLines, outLines, regLines, portEvalLines, portCommitLines), cgst) <- runStateT gen (CGState 0 [])
   let initLines =
-        if null (ksRegs spec)
+        if null (ksRegs spec) && null (ksMems spec)
           then ["  st->_unused = 0U;"]
           else [ "  st->" ++ krName r ++ " = " ++ renderLit name (krInit r) ++ ";" | r <- ksRegs spec ]
+               ++ concatMap (memInitLines freestanding name) (ksMems spec)
       commitLines =
         if null (ksRegs spec)
           then []
@@ -217,6 +280,10 @@ renderSource opts spec name lowerName hName = do
         [ "  (void)st;" | null (ksRegs spec) ]
         ++ [ "  (void)in;" | null (ksInputs spec) ]
         ++ [ "  (void)out;" | null (ksOutputs spec) ]
+      arrayHelpers =
+        concatMap (romHelperLines name) (ksRoms spec)
+        ++ concatMap (memHelperLines name) (ksMems spec)
+      foldHelpers = reverse (cgHelpers cgst)
   Right $ unlines $
     [ "/* Generated by AFSM.Codegen.C99 — DO NOT EDIT */"
     , "#if defined(__clang__) || !defined(__GNUC__)"
@@ -228,7 +295,10 @@ renderSource opts spec name lowerName hName = do
     ++ (if freestanding then [] else ["#include <string.h>"])
     ++ [ ""
        , c99RuntimeHelpers freestanding
-       , "size_t " ++ lowerName ++ "_snapshot_size(void) {"
+       ]
+    ++ (if null arrayHelpers then [] else ["/* Kernel IR v2: ROM tables and total memory / ROM reads */"] ++ arrayHelpers)
+    ++ (if null foldHelpers then [] else ["/* Kernel IR v2: bounded folds */"] ++ foldHelpers)
+    ++ [ "size_t " ++ lowerName ++ "_snapshot_size(void) {"
        , "  return sizeof(" ++ name ++ "_State);"
        , "}"
        , ""
@@ -244,23 +314,176 @@ renderSource opts spec name lowerName hName = do
     ++ (if null wireLines then [] else ["  /* Phase 1: acyclic combinational wires */"] ++ wireLines)
     ++ (if null outLines then [] else ["  /* Phase 2a: outputs */"] ++ outLines)
     ++ (if null regLines then [] else ["  /* Phase 2b: synchronous next-register values */"] ++ regLines)
+    ++ (if null portEvalLines then [] else ["  /* Phase 2b': write-port enables / indices / values (pre-tick state) */"] ++ portEvalLines)
+    ++ (if null portCommitLines then [] else ["  /* Phase 2c': memory write commit (declaration order, later writes win) */"] ++ portCommitLines)
     ++ (if null commitLines then [] else ["  /* Phase 2c: atomic state commit */"] ++ commitLines)
     ++ ["}"]
 
-renderWire :: C99Options -> KernelSpec -> String -> KWireDecl -> Either [String] String
-renderWire opts spec name w = do
-  e <- renderExpr opts spec name (kwExpr w)
-  Right ("  const " ++ cType name (kwType w) ++ " w_" ++ kwName w ++ " = " ++ e ++ ";")
+renderWire :: Ctx -> KWireDecl -> CG String
+renderWire ctx w = do
+  e <- renderExpr ctx (kwExpr w)
+  pure ("  const " ++ cType (cxName ctx) (kwType w) ++ " w_" ++ kwName w ++ " = " ++ e ++ ";")
 
-renderOut :: C99Options -> KernelSpec -> String -> KOutDecl -> Either [String] String
-renderOut opts spec name o = do
-  e <- renderExpr opts spec name (koExpr o)
-  Right ("  out->" ++ koName o ++ " = " ++ e ++ ";")
+renderOut :: Ctx -> KOutDecl -> CG String
+renderOut ctx o = do
+  e <- renderExpr ctx (koExpr o)
+  pure ("  out->" ++ koName o ++ " = " ++ e ++ ";")
 
-renderRegNext :: C99Options -> KernelSpec -> String -> KRegDecl -> Either [String] String
-renderRegNext opts spec name r = do
-  e <- renderExpr opts spec name (krNext r)
-  Right ("  const " ++ cType name (krType r) ++ " next_" ++ krName r ++ " = " ++ e ++ ";")
+renderRegNext :: Ctx -> KRegDecl -> CG String
+renderRegNext ctx r = do
+  e <- renderExpr ctx (krNext r)
+  pure ("  const " ++ cType (cxName ctx) (krType r) ++ " next_" ++ krName r ++ " = " ++ e ++ ";")
+
+-- | Element literal usable in a static initialiser (@f64@ as raw bits).
+cStaticElem :: String -> KVal -> String
+cStaticElem _ (VF64 d) = "0x" ++ showHexWord64 (castDoubleToWord64 d) ++ "ULL"
+cStaticElem k v        = renderLit k v
+
+-- | Storage type of a static table (@f64@ tables hold bit patterns).
+cStaticType :: String -> KType -> String
+cStaticType _ KF64 = "uint64_t"
+cStaticType k t    = cType k t
+
+cStaticRead :: KType -> String -> String
+cStaticRead KF64 x = "afsm_bits_to_f64(" ++ x ++ ")"
+cStaticRead _ x    = x
+
+staticTable :: String -> KType -> String -> [KVal] -> [String]
+staticTable k t tbl vals =
+  [ "static const " ++ cStaticType k t ++ " " ++ tbl ++ "[" ++ show (length vals) ++ "] = {" ]
+  ++ [ "  " ++ intercalate ", " (map (cStaticElem k) chunk) ++ "," | chunk <- chunksOf 8 vals ]
+  ++ [ "};" ]
+
+chunksOf :: Int -> [a] -> [[a]]
+chunksOf _ [] = []
+chunksOf n xs = let (a, b) = splitAt n xs in a : chunksOf n b
+
+romHelperLines :: String -> KRomDecl -> [String]
+romHelperLines k r =
+  let nm = kroName r
+      t  = kroType r
+      n  = length (kroValues r)
+  in staticTable k t ("afsm_rom_" ++ nm) (kroValues r)
+     ++ [ "static inline " ++ cType k t ++ " afsm_rom_rd_" ++ nm ++ "(int32_t i) {"
+        , "  return (i >= 0 && i < " ++ cI32Lit (fromIntegral n) ++ ") ? "
+            ++ cStaticRead t ("afsm_rom_" ++ nm ++ "[i]") ++ " : " ++ renderLit k (kroDefault r) ++ ";"
+        , "}"
+        , ""
+        ]
+
+memHelperLines :: String -> KMemDecl -> [String]
+memHelperLines k m =
+  let nm = kmName m
+      t  = kmType m
+  in (case kmInit m of
+        KMemList vs -> staticTable k t ("afsm_init_" ++ nm) vs
+        KMemFill _  -> [])
+     ++ [ "static inline " ++ cType k t ++ " afsm_mem_rd_" ++ nm ++ "(const " ++ k ++ "_State *st, int32_t i) {"
+        , "  return (i >= 0 && i < " ++ cI32Lit (fromIntegral (kmSize m)) ++ ") ? st->" ++ nm ++ "[i] : "
+            ++ renderLit k (kmDefault m) ++ ";"
+        , "}"
+        , ""
+        ]
+
+-- | Is a value all-zero bits (already established by zeroing the state)?
+isZeroBits :: KVal -> Bool
+isZeroBits (VBool b)       = not b
+isZeroBits (VI32 n)        = n == 0
+isZeroBits (VI64 n)        = n == 0
+isZeroBits (VFixed64 _ n)  = n == 0
+isZeroBits (VF64 d)        = castDoubleToWord64 d == 0
+isZeroBits (VEnum _ t)     = t == 0
+
+-- | Loop-store target pointer for memory @m@ (@volatile@ when freestanding).
+storePtrDecl :: Bool -> String -> KMemDecl -> String
+storePtrDecl freestanding k m =
+  (if freestanding then "volatile " else "") ++ cType k (kmType m) ++ " *afsm_p = st->" ++ kmName m ++ ";"
+
+memInitLines :: Bool -> String -> KMemDecl -> [String]
+memInitLines freestanding k m =
+  let n = cI32Lit (fromIntegral (kmSize m))
+      loop rhs =
+        [ "  {"
+        , "    " ++ storePtrDecl freestanding k m
+        , "    int32_t afsm_i;"
+        , "    for (afsm_i = 0; afsm_i < " ++ n ++ "; ++afsm_i) afsm_p[afsm_i] = " ++ rhs ++ ";"
+        , "  }"
+        ]
+  in case kmInit m of
+       KMemFill v
+         | isZeroBits v -> []
+         | otherwise    -> loop (renderLit k v)
+       KMemList _ -> loop (cStaticRead (kmType m) ("afsm_init_" ++ kmName m ++ "[afsm_i]"))
+
+-- | Lines evaluating (phase 2b') and committing (phase 2c') one write port.
+renderPort :: Ctx -> Int -> (KWriteMode, KWritePort) -> CG ([String], [String])
+renderPort ctx k (mode, p) = do
+  let spec = cxSpec ctx
+      kName = cxName ctx
+      freestanding = c99Freestanding (cxOpts ctx)
+  m <- case [ md | md <- ksMems spec, kmName md == kpMem p ] of
+         (md : _) -> pure md
+         []       -> cgFail ["C99 codegen: unknown mem '" ++ kpMem p ++ "'"]
+  let t = cType kName (kmType m)
+      n = cI32Lit (fromIntegral (kmSize m))
+      wp = "wp" ++ show k
+      inBounds ix = ix ++ " >= 0 && " ++ ix ++ " < " ++ n
+  case (mode, kpRange p) of
+    (_, Nothing) -> do
+      en  <- renderExpr ctx (kpWhen p)
+      idx <- renderExpr ctx (kpIdx p)
+      val <- renderExpr ctx (kpVal p)
+      pure ( [ "  const bool " ++ wp ++ "_en = " ++ en ++ ";"
+             , "  const int32_t " ++ wp ++ "_idx = " ++ idx ++ ";"
+             , "  const " ++ t ++ " " ++ wp ++ "_val = " ++ val ++ ";"
+             ]
+           , [ "  if (" ++ wp ++ "_en && " ++ inBounds (wp ++ "_idx") ++ ") st->" ++ kmName m ++ "[" ++ wp ++ "_idx] = " ++ wp ++ "_val;" ] )
+    (_, Just (KRange _ lo hi)) | lo >= hi -> pure ([], [])
+    (WriteLoopBuffered, Just (KRange v lo hi)) -> do
+      let ctx' = ctx { cxLocals = Map.insert v KI32 (cxLocals ctx) }
+          len  = toInteger hi - toInteger lo
+          lv   = "l_" ++ v
+      en  <- renderExpr ctx' (kpWhen p)
+      idx <- renderExpr ctx' (kpIdx p)
+      val <- renderExpr ctx' (kpVal p)
+      pure ( [ "  " ++ (if freestanding then "volatile " else "") ++ "struct { bool en; int32_t idx; " ++ t ++ " val; } " ++ wp ++ "[" ++ show len ++ "];"
+             , "  {"
+             , "    int32_t " ++ lv ++ ";"
+             , "    size_t afsm_j = 0U;"
+             , "    for (" ++ lv ++ " = " ++ cI32Lit lo ++ "; " ++ lv ++ " < " ++ cI32Lit hi ++ "; ++" ++ lv ++ ", ++afsm_j) {"
+             , "      " ++ wp ++ "[afsm_j].en = " ++ en ++ ";"
+             , "      " ++ wp ++ "[afsm_j].idx = " ++ idx ++ ";"
+             , "      " ++ wp ++ "[afsm_j].val = " ++ val ++ ";"
+             , "    }"
+             , "  }"
+             ]
+           , [ "  {"
+             , "    " ++ storePtrDecl freestanding kName m
+             , "    size_t afsm_j;"
+             , "    for (afsm_j = 0U; afsm_j < " ++ show len ++ "U; ++afsm_j) {"
+             , "      const int32_t afsm_ix = " ++ wp ++ "[afsm_j].idx;"
+             , "      if (" ++ wp ++ "[afsm_j].en && " ++ inBounds "afsm_ix" ++ ") afsm_p[afsm_ix] = " ++ wp ++ "[afsm_j].val;"
+             , "    }"
+             , "  }"
+             ] )
+    (_, Just (KRange v lo hi)) -> do
+      let ctx' = ctx { cxLocals = Map.insert v KI32 (cxLocals ctx) }
+          lv   = "l_" ++ v
+      en  <- renderExpr ctx' (kpWhen p)
+      idx <- renderExpr ctx' (kpIdx p)
+      val <- renderExpr ctx' (kpVal p)
+      pure ( []
+           , [ "  {"
+             , "    " ++ storePtrDecl freestanding kName m
+             , "    int32_t " ++ lv ++ ";"
+             , "    for (" ++ lv ++ " = " ++ cI32Lit lo ++ "; " ++ lv ++ " < " ++ cI32Lit hi ++ "; ++" ++ lv ++ ") {"
+             , "      if (" ++ en ++ ") {"
+             , "        const int32_t afsm_ix = " ++ idx ++ ";"
+             , "        if (" ++ inBounds "afsm_ix" ++ ") afsm_p[afsm_ix] = " ++ val ++ ";"
+             , "      }"
+             , "    }"
+             , "  }"
+             ] )
 
 renderLit :: String -> KVal -> String
 renderLit _ (VBool True)     = "true"
@@ -289,46 +512,49 @@ showHexWord64 w =
       pad = replicate (max 0 (16 - length h)) '0'
   in pad ++ h
 
-renderExpr :: C99Options -> KernelSpec -> String -> KExpr -> Either [String] String
-renderExpr opts spec kName = go
+renderExpr :: Ctx -> KExpr -> CG String
+renderExpr ctx = go
   where
-    infer e = case typecheckExpr spec e of
-      Left err -> Left [err]
-      Right t  -> Right t
+    opts  = cxOpts ctx
+    spec  = cxSpec ctx
+    kName = cxName ctx
+    infer e = case typecheckExprWith spec (cxLocals ctx) e of
+      Left err -> cgFail [err]
+      Right t  -> pure t
 
-    go (ELit v)  = Right (renderLit kName v)
-    go (EIn nm)  = Right ("in->" ++ nm)
-    go (EReg nm) = Right ("st->" ++ nm)
-    go (EVar nm) = Right ("w_" ++ nm)
+    go (ELit v)  = pure (renderLit kName v)
+    go (EIn nm)  = pure ("in->" ++ nm)
+    go (EReg nm) = pure ("st->" ++ nm)
+    go (EVar nm) = pure ("w_" ++ nm)
     go (EUnOp op x) = do
       tx <- infer x
       ex <- go x
       case op of
-        OpNot      -> Right ("(!" ++ ex ++ ")")
+        OpNot      -> pure ("(!" ++ ex ++ ")")
         OpNegWrap  -> case tx of
-          KI32       -> Right ("afsm_i32_neg_wrap(" ++ ex ++ ")")
-          KI64       -> Right ("afsm_i64_neg_wrap(" ++ ex ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_neg_wrap(" ++ ex ++ ")")
-          KF64       -> Right ("(-(" ++ ex ++ "))")
-          _          -> Left ["C99 codegen: invalid OpNegWrap type " ++ show tx]
+          KI32       -> pure ("afsm_i32_neg_wrap(" ++ ex ++ ")")
+          KI64       -> pure ("afsm_i64_neg_wrap(" ++ ex ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_neg_wrap(" ++ ex ++ ")")
+          KF64       -> pure ("(-(" ++ ex ++ "))")
+          _          -> cgFail ["C99 codegen: invalid OpNegWrap type " ++ show tx]
         OpNegSat   -> case tx of
-          KI32       -> Right ("afsm_i32_neg_sat(" ++ ex ++ ")")
-          KI64       -> Right ("afsm_i64_neg_sat(" ++ ex ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_neg_sat(" ++ ex ++ ")")
-          KF64       -> Right ("(-(" ++ ex ++ "))")
-          _          -> Left ["C99 codegen: invalid OpNegSat type " ++ show tx]
+          KI32       -> pure ("afsm_i32_neg_sat(" ++ ex ++ ")")
+          KI64       -> pure ("afsm_i64_neg_sat(" ++ ex ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_neg_sat(" ++ ex ++ ")")
+          KF64       -> pure ("(-(" ++ ex ++ "))")
+          _          -> cgFail ["C99 codegen: invalid OpNegSat type " ++ show tx]
         OpAbsSat   -> case tx of
-          KI32       -> Right ("afsm_i32_abs_sat(" ++ ex ++ ")")
-          KI64       -> Right ("afsm_i64_abs_sat(" ++ ex ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_abs_sat(" ++ ex ++ ")")
-          KF64       -> Right ("afsm_f64_abs(" ++ ex ++ ")")
-          _          -> Left ["C99 codegen: invalid OpAbsSat type " ++ show tx]
-        OpI32ToI64 -> Right ("((int64_t)(" ++ ex ++ "))")
-        OpI64ToI32 -> Right ("afsm_i64_to_i32(" ++ ex ++ ")")
+          KI32       -> pure ("afsm_i32_abs_sat(" ++ ex ++ ")")
+          KI64       -> pure ("afsm_i64_abs_sat(" ++ ex ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_abs_sat(" ++ ex ++ ")")
+          KF64       -> pure ("afsm_f64_abs(" ++ ex ++ ")")
+          _          -> cgFail ["C99 codegen: invalid OpAbsSat type " ++ show tx]
+        OpI32ToI64 -> pure ("((int64_t)(" ++ ex ++ "))")
+        OpI64ToI32 -> pure ("afsm_i64_to_i32(" ++ ex ++ ")")
         OpI64ToF64
-          | c99Freestanding opts -> Right ("afsm_i64_to_f64(" ++ ex ++ ")")
-          | otherwise            -> Right ("((double)(" ++ ex ++ "))")
-        OpEnumTag  -> Right ("((int32_t)(" ++ ex ++ "))")
+          | c99Freestanding opts -> pure ("afsm_i64_to_f64(" ++ ex ++ ")")
+          | otherwise            -> pure ("((double)(" ++ ex ++ "))")
+        OpEnumTag  -> pure ("((int32_t)(" ++ ex ++ "))")
 
     go (EBinOp op x y) = do
       tx <- infer x
@@ -336,101 +562,142 @@ renderExpr opts spec kName = go
       ey <- go y
       case op of
         OpAddWrap -> case tx of
-          KI32       -> Right ("afsm_i32_add_wrap(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64       -> Right ("afsm_i64_add_wrap(" ++ ex ++ ", " ++ ey ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_add_wrap(" ++ ex ++ ", " ++ ey ++ ")")
-          _          -> Left ["C99 codegen: invalid OpAddWrap type " ++ show tx]
+          KI32       -> pure ("afsm_i32_add_wrap(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64       -> pure ("afsm_i64_add_wrap(" ++ ex ++ ", " ++ ey ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_add_wrap(" ++ ex ++ ", " ++ ey ++ ")")
+          _          -> cgFail ["C99 codegen: invalid OpAddWrap type " ++ show tx]
         OpSubWrap -> case tx of
-          KI32       -> Right ("afsm_i32_sub_wrap(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64       -> Right ("afsm_i64_sub_wrap(" ++ ex ++ ", " ++ ey ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_sub_wrap(" ++ ex ++ ", " ++ ey ++ ")")
-          _          -> Left ["C99 codegen: invalid OpSubWrap type " ++ show tx]
+          KI32       -> pure ("afsm_i32_sub_wrap(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64       -> pure ("afsm_i64_sub_wrap(" ++ ex ++ ", " ++ ey ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_sub_wrap(" ++ ex ++ ", " ++ ey ++ ")")
+          _          -> cgFail ["C99 codegen: invalid OpSubWrap type " ++ show tx]
         OpMulWrap -> case tx of
-          KI32 -> Right ("afsm_i32_mul_wrap(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64 -> Right ("afsm_i64_mul_wrap(" ++ ex ++ ", " ++ ey ++ ")")
-          _    -> Left ["C99 codegen: invalid OpMulWrap type " ++ show tx]
+          KI32 -> pure ("afsm_i32_mul_wrap(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64 -> pure ("afsm_i64_mul_wrap(" ++ ex ++ ", " ++ ey ++ ")")
+          _    -> cgFail ["C99 codegen: invalid OpMulWrap type " ++ show tx]
         OpAddSat -> case tx of
-          KI32       -> Right ("afsm_i32_add_sat(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64       -> Right ("afsm_i64_add_sat(" ++ ex ++ ", " ++ ey ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_add_sat(" ++ ex ++ ", " ++ ey ++ ")")
-          _          -> Left ["C99 codegen: invalid OpAddSat type " ++ show tx]
+          KI32       -> pure ("afsm_i32_add_sat(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64       -> pure ("afsm_i64_add_sat(" ++ ex ++ ", " ++ ey ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_add_sat(" ++ ex ++ ", " ++ ey ++ ")")
+          _          -> cgFail ["C99 codegen: invalid OpAddSat type " ++ show tx]
         OpSubSat -> case tx of
-          KI32       -> Right ("afsm_i32_sub_sat(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64       -> Right ("afsm_i64_sub_sat(" ++ ex ++ ", " ++ ey ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_sub_sat(" ++ ex ++ ", " ++ ey ++ ")")
-          _          -> Left ["C99 codegen: invalid OpSubSat type " ++ show tx]
+          KI32       -> pure ("afsm_i32_sub_sat(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64       -> pure ("afsm_i64_sub_sat(" ++ ex ++ ", " ++ ey ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_sub_sat(" ++ ex ++ ", " ++ ey ++ ")")
+          _          -> cgFail ["C99 codegen: invalid OpSubSat type " ++ show tx]
         OpMulSat -> case tx of
-          KI32 -> Right ("afsm_i32_mul_sat(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64 -> Right ("afsm_i64_mul_sat(" ++ ex ++ ", " ++ ey ++ ")")
-          _    -> Left ["C99 codegen: invalid OpMulSat type " ++ show tx]
+          KI32 -> pure ("afsm_i32_mul_sat(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64 -> pure ("afsm_i64_mul_sat(" ++ ex ++ ", " ++ ey ++ ")")
+          _    -> cgFail ["C99 codegen: invalid OpMulSat type " ++ show tx]
         OpSafeQuot -> case tx of
-          KI32 -> Right ("afsm_i32_safe_quot(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64 -> Right ("afsm_i64_safe_quot(" ++ ex ++ ", " ++ ey ++ ")")
-          _    -> Left ["C99 codegen: invalid OpSafeQuot type " ++ show tx]
+          KI32 -> pure ("afsm_i32_safe_quot(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64 -> pure ("afsm_i64_safe_quot(" ++ ex ++ ", " ++ ey ++ ")")
+          _    -> cgFail ["C99 codegen: invalid OpSafeQuot type " ++ show tx]
         OpSafeRem -> case tx of
-          KI32 -> Right ("afsm_i32_safe_rem(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64 -> Right ("afsm_i64_safe_rem(" ++ ex ++ ", " ++ ey ++ ")")
-          _    -> Left ["C99 codegen: invalid OpSafeRem type " ++ show tx]
+          KI32 -> pure ("afsm_i32_safe_rem(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64 -> pure ("afsm_i64_safe_rem(" ++ ex ++ ", " ++ ey ++ ")")
+          _    -> cgFail ["C99 codegen: invalid OpSafeRem type " ++ show tx]
         OpBitAnd -> case tx of
-          KI32 -> Right ("afsm_u32_to_i32(((uint32_t)(" ++ ex ++ ")) & ((uint32_t)(" ++ ey ++ ")))")
-          KI64 -> Right ("afsm_u64_to_i64(((uint64_t)(" ++ ex ++ ")) & ((uint64_t)(" ++ ey ++ ")))")
-          _    -> Left ["C99 codegen: invalid OpBitAnd type " ++ show tx]
+          KI32 -> pure ("afsm_u32_to_i32(((uint32_t)(" ++ ex ++ ")) & ((uint32_t)(" ++ ey ++ ")))")
+          KI64 -> pure ("afsm_u64_to_i64(((uint64_t)(" ++ ex ++ ")) & ((uint64_t)(" ++ ey ++ ")))")
+          _    -> cgFail ["C99 codegen: invalid OpBitAnd type " ++ show tx]
         OpBitOr -> case tx of
-          KI32 -> Right ("afsm_u32_to_i32(((uint32_t)(" ++ ex ++ ")) | ((uint32_t)(" ++ ey ++ ")))")
-          KI64 -> Right ("afsm_u64_to_i64(((uint64_t)(" ++ ex ++ ")) | ((uint64_t)(" ++ ey ++ ")))")
-          _    -> Left ["C99 codegen: invalid OpBitOr type " ++ show tx]
+          KI32 -> pure ("afsm_u32_to_i32(((uint32_t)(" ++ ex ++ ")) | ((uint32_t)(" ++ ey ++ ")))")
+          KI64 -> pure ("afsm_u64_to_i64(((uint64_t)(" ++ ex ++ ")) | ((uint64_t)(" ++ ey ++ ")))")
+          _    -> cgFail ["C99 codegen: invalid OpBitOr type " ++ show tx]
         OpBitXor -> case tx of
-          KI32 -> Right ("afsm_u32_to_i32(((uint32_t)(" ++ ex ++ ")) ^ ((uint32_t)(" ++ ey ++ ")))")
-          KI64 -> Right ("afsm_u64_to_i64(((uint64_t)(" ++ ex ++ ")) ^ ((uint64_t)(" ++ ey ++ ")))")
-          _    -> Left ["C99 codegen: invalid OpBitXor type " ++ show tx]
+          KI32 -> pure ("afsm_u32_to_i32(((uint32_t)(" ++ ex ++ ")) ^ ((uint32_t)(" ++ ey ++ ")))")
+          KI64 -> pure ("afsm_u64_to_i64(((uint64_t)(" ++ ex ++ ")) ^ ((uint64_t)(" ++ ey ++ ")))")
+          _    -> cgFail ["C99 codegen: invalid OpBitXor type " ++ show tx]
         OpShl -> case tx of
-          KI32 -> Right ("afsm_i32_shl(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64 -> Right ("afsm_i64_shl(" ++ ex ++ ", " ++ ey ++ ")")
-          _    -> Left ["C99 codegen: invalid OpShl type " ++ show tx]
+          KI32 -> pure ("afsm_i32_shl(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64 -> pure ("afsm_i64_shl(" ++ ex ++ ", " ++ ey ++ ")")
+          _    -> cgFail ["C99 codegen: invalid OpShl type " ++ show tx]
         OpShrLogical -> case tx of
-          KI32 -> Right ("afsm_i32_shr_logical(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64 -> Right ("afsm_i64_shr_logical(" ++ ex ++ ", " ++ ey ++ ")")
-          _    -> Left ["C99 codegen: invalid OpShrLogical type " ++ show tx]
+          KI32 -> pure ("afsm_i32_shr_logical(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64 -> pure ("afsm_i64_shr_logical(" ++ ex ++ ", " ++ ey ++ ")")
+          _    -> cgFail ["C99 codegen: invalid OpShrLogical type " ++ show tx]
         OpShrArith -> case tx of
-          KI32 -> Right ("afsm_i32_shr_arith(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64 -> Right ("afsm_i64_shr_arith(" ++ ex ++ ", " ++ ey ++ ")")
-          _    -> Left ["C99 codegen: invalid OpShrArith type " ++ show tx]
+          KI32 -> pure ("afsm_i32_shr_arith(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64 -> pure ("afsm_i64_shr_arith(" ++ ex ++ ", " ++ ey ++ ")")
+          _    -> cgFail ["C99 codegen: invalid OpShrArith type " ++ show tx]
         OpFixedMulSat sc ->
-          Right ("afsm_fixed_mul_sat(" ++ ex ++ ", " ++ ey ++ ", " ++ cI64Lit sc ++ ")")
-        OpFAdd -> Right ("((" ++ ex ++ ") + (" ++ ey ++ "))")
-        OpFSub -> Right ("((" ++ ex ++ ") - (" ++ ey ++ "))")
-        OpFMul -> Right ("((" ++ ex ++ ") * (" ++ ey ++ "))")
-        OpFDiv -> Right ("((" ++ ex ++ ") / (" ++ ey ++ "))")
+          pure ("afsm_fixed_mul_sat(" ++ ex ++ ", " ++ ey ++ ", " ++ cI64Lit sc ++ ")")
+        OpFAdd -> pure ("((" ++ ex ++ ") + (" ++ ey ++ "))")
+        OpFSub -> pure ("((" ++ ex ++ ") - (" ++ ey ++ "))")
+        OpFMul -> pure ("((" ++ ex ++ ") * (" ++ ey ++ "))")
+        OpFDiv -> pure ("((" ++ ex ++ ") / (" ++ ey ++ "))")
         _ | c99Freestanding opts, tx == KF64, Just fn <- lookup op freestandingF64Cmp ->
-              Right (fn ++ "(" ++ ex ++ ", " ++ ey ++ ")")
+              pure (fn ++ "(" ++ ex ++ ", " ++ ey ++ ")")
         OpMin  -> case tx of
-          KI32       -> Right ("afsm_i32_min(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64       -> Right ("afsm_i64_min(" ++ ex ++ ", " ++ ey ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_min(" ++ ex ++ ", " ++ ey ++ ")")
-          KF64       -> Right ("afsm_f64_min(" ++ ex ++ ", " ++ ey ++ ")")
-          _          -> Left ["C99 codegen: invalid OpMin type " ++ show tx]
+          KI32       -> pure ("afsm_i32_min(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64       -> pure ("afsm_i64_min(" ++ ex ++ ", " ++ ey ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_min(" ++ ex ++ ", " ++ ey ++ ")")
+          KF64       -> pure ("afsm_f64_min(" ++ ex ++ ", " ++ ey ++ ")")
+          _          -> cgFail ["C99 codegen: invalid OpMin type " ++ show tx]
         OpMax  -> case tx of
-          KI32       -> Right ("afsm_i32_max(" ++ ex ++ ", " ++ ey ++ ")")
-          KI64       -> Right ("afsm_i64_max(" ++ ex ++ ", " ++ ey ++ ")")
-          KFixed64 _ -> Right ("afsm_i64_max(" ++ ex ++ ", " ++ ey ++ ")")
-          KF64       -> Right ("afsm_f64_max(" ++ ex ++ ", " ++ ey ++ ")")
-          _          -> Left ["C99 codegen: invalid OpMax type " ++ show tx]
-        OpEq  -> Right ("((" ++ ex ++ ") == (" ++ ey ++ "))")
-        OpNe  -> Right ("((" ++ ex ++ ") != (" ++ ey ++ "))")
-        OpLt  -> Right ("((" ++ ex ++ ") < (" ++ ey ++ "))")
-        OpLe  -> Right ("((" ++ ex ++ ") <= (" ++ ey ++ "))")
-        OpGt  -> Right ("((" ++ ex ++ ") > (" ++ ey ++ "))")
-        OpGe  -> Right ("((" ++ ex ++ ") >= (" ++ ey ++ "))")
-        OpAnd -> Right ("((" ++ ex ++ ") && (" ++ ey ++ "))")
-        OpOr  -> Right ("((" ++ ex ++ ") || (" ++ ey ++ "))")
+          KI32       -> pure ("afsm_i32_max(" ++ ex ++ ", " ++ ey ++ ")")
+          KI64       -> pure ("afsm_i64_max(" ++ ex ++ ", " ++ ey ++ ")")
+          KFixed64 _ -> pure ("afsm_i64_max(" ++ ex ++ ", " ++ ey ++ ")")
+          KF64       -> pure ("afsm_f64_max(" ++ ex ++ ", " ++ ey ++ ")")
+          _          -> cgFail ["C99 codegen: invalid OpMax type " ++ show tx]
+        OpEq  -> pure ("((" ++ ex ++ ") == (" ++ ey ++ "))")
+        OpNe  -> pure ("((" ++ ex ++ ") != (" ++ ey ++ "))")
+        OpLt  -> pure ("((" ++ ex ++ ") < (" ++ ey ++ "))")
+        OpLe  -> pure ("((" ++ ex ++ ") <= (" ++ ey ++ "))")
+        OpGt  -> pure ("((" ++ ex ++ ") > (" ++ ey ++ "))")
+        OpGe  -> pure ("((" ++ ex ++ ") >= (" ++ ey ++ "))")
+        OpAnd -> pure ("((" ++ ex ++ ") && (" ++ ey ++ "))")
+        OpOr  -> pure ("((" ++ ex ++ ") || (" ++ ey ++ "))")
 
     go (EIf c t f) = do
       ec <- go c
       et <- go t
       ef <- go f
-      Right ("((" ++ ec ++ ") ? (" ++ et ++ ") : (" ++ ef ++ "))")
+      pure ("((" ++ ec ++ ") ? (" ++ et ++ ") : (" ++ ef ++ "))")
 
     go (EClamp x lo hi) = go (EBinOp OpMin (EBinOp OpMax x lo) hi)
+
+    go (EMemRead m ix) = do
+      ei <- go ix
+      pure ("afsm_mem_rd_" ++ m ++ "(st, " ++ ei ++ ")")
+    go (ERomRead r ix) = do
+      ei <- go ix
+      pure ("afsm_rom_rd_" ++ r ++ "(" ++ ei ++ ")")
+    go (ELocal nm) = pure ("l_" ++ nm)
+    go e@(EFold (KRange v lo hi) acc accT ini body) = do
+      let locals   = cxLocals ctx
+          freeLs   = Set.toAscList (exprFreeLocals e)
+          freeWs   = Set.toAscList (exprWireDeps e)
+          wireTys  = Map.fromList [ (kwName w, kwType w) | w <- ksWires spec ]
+          ctxBody  = ctx { cxLocals = Map.insert acc accT (Map.insert v KI32 locals) }
+      wParams <- mapM (\w -> maybe (cgFail ["C99 codegen: unknown wire '" ++ w ++ "' in fold"])
+                                   (\t -> pure (cType kName t ++ " w_" ++ w)) (Map.lookup w wireTys)) freeWs
+      lParams <- mapM (\l -> maybe (cgFail ["C99 codegen: unbound local '" ++ l ++ "' in fold"])
+                                   (\t -> pure (cType kName t ++ " l_" ++ l)) (Map.lookup l locals)) freeLs
+      eInit <- go ini
+      eBody <- renderExpr ctxBody body
+      st0 <- get
+      let k   = cgNextFold st0
+          fn  = "afsm_fold_" ++ show k
+          tyS = cType kName accT
+          lv  = "l_" ++ v
+          la  = "l_" ++ acc
+          params = intercalate ", " ([ "const " ++ kName ++ "_State *st", "const " ++ kName ++ "_Input *in" ] ++ wParams ++ lParams)
+          def = unlines
+            [ "static " ++ tyS ++ " " ++ fn ++ "(" ++ params ++ ") {"
+            , "  " ++ tyS ++ " " ++ la ++ " = " ++ eInit ++ ";"
+            , "  int32_t " ++ lv ++ ";"
+            , "  (void)st;"
+            , "  (void)in;"
+            , "  for (" ++ lv ++ " = " ++ cI32Lit lo ++ "; " ++ lv ++ " < " ++ cI32Lit hi ++ "; ++" ++ lv ++ ") {"
+            , "    " ++ la ++ " = " ++ eBody ++ ";"
+            , "  }"
+            , "  return " ++ la ++ ";"
+            , "}"
+            ]
+      put st0 { cgNextFold = k + 1, cgHelpers = def : cgHelpers st0 }
+      pure (fn ++ "(" ++ intercalate ", " (["st", "in"] ++ map ("w_" ++) freeWs ++ map ("l_" ++) freeLs) ++ ")")
 
 -- | Freestanding f64 comparison / min / max helpers (pure integer IEEE-754
 -- bit-pattern logic; no @__ltdf2@-family libcalls).

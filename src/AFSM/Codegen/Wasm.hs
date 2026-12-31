@@ -30,16 +30,40 @@
 -- * @step()@: Execute one atomic two-phase synchronous tick
 -- * @state_ptr() -> i32@, @state_bytes() -> i32@
 -- * @in_ptr() -> i32@, @out_ptr() -> i32@
+--
+-- === Kernel IR v2 (memories, ROMs, write ports, folds)
+--
+-- * Linear memory becomes @[State (registers, then memories) | Input |
+--   Output | Scratch | Data]@. Every memory is an 8-byte aligned array inside
+--   the state region, so @snapshot()@ / @restore()@ cover memory contents.
+-- * ROM tables and list initialisers of memories live in the @Data@ region,
+--   filled by an active data segment; @init()@ (re)initialises memories with
+--   fill / copy loops.
+-- * Reads are total: an unsigned @i32.lt_u@ bounds check selects between the
+--   load (@offset=@ the array base) and the declared default.
+-- * Folds and @forall@ write ports compile to @block@ / @loop@ / @br_if@
+--   loops over fresh locals (no unrolling). Buffered @forall@ ports (see
+--   'kernelWriteModes') stage @(en, idx, val)@ records of 16 bytes in the
+--   @Scratch@ region.
+-- * The ES-module wrapper exposes @mems.<name>@ / @roms.<name>@ accessors
+--   (@length@, @get(i)@, @set(i, v)@ for memories, @toArray()@), and
+--   @getState()@ includes memory contents as arrays.
+-- * Output for kernels without v2 features is unchanged.
 -----------------------------------------------------------------------------
 
 module AFSM.Codegen.Wasm
   ( WasmFieldLayout(..)
+  , WasmArrayLayout(..)
   , WasmLayout(..)
   , WasmOutput(..)
   , computeWasmLayout
   , emitWasm
+  , emitWasmWithValidation
   ) where
 
+import Control.Monad (zipWithM)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.State.Strict (StateT, runStateT, get, put)
 import Data.Bits (Bits(..))
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
@@ -65,7 +89,18 @@ data WasmFieldLayout = WasmFieldLayout
   , wfSize   :: !Int
   } deriving (Eq, Show)
 
--- | Deterministic 8-byte-aligned linear memory layout @[State | Input | Output]@.
+-- | Placement of a memory, ROM or memory-initialiser array (Kernel IR v2).
+data WasmArrayLayout = WasmArrayLayout
+  { waName     :: !String
+  , waType     :: !KType
+  , waOffset   :: !Int   -- ^ Absolute byte offset in linear memory (8-byte aligned)
+  , waLength   :: !Int   -- ^ Number of elements
+  , waElemSize :: !Int   -- ^ Bytes per element (4 or 8)
+  } deriving (Eq, Show)
+
+-- | Deterministic 8-byte-aligned linear memory layout
+-- @[State | Input | Output | Scratch | Data]@ (the last two are empty for v1
+-- kernels).
 data WasmLayout = WasmLayout
   { wlStateFields :: ![WasmFieldLayout]
   , wlInFields    :: ![WasmFieldLayout]
@@ -77,6 +112,18 @@ data WasmLayout = WasmLayout
   , wlOutOffset   :: !Int
   , wlOutBytes    :: !Int
   , wlMemoryPages :: !Int
+  , wlMems        :: ![WasmArrayLayout]
+    -- ^ Memories (inside the state region, after the registers)
+  , wlRoms        :: ![WasmArrayLayout]
+    -- ^ ROM tables (data region)
+  , wlMemInits    :: ![WasmArrayLayout]
+    -- ^ Initial images of list-initialised memories (data region; named after the memory)
+  , wlScratch     :: ![(Int, Int)]
+    -- ^ @(write port index, absolute offset)@ of buffered @forall@ staging buffers (16-byte records)
+  , wlScratchOffset :: !Int
+  , wlScratchBytes  :: !Int
+  , wlDataOffset    :: !Int
+  , wlDataBytes     :: !Int
   } deriving (Eq, Show)
 
 -- | Complete WebAssembly + TypeScript/JavaScript code generation output.
@@ -111,16 +158,36 @@ layoutFields = go 0 []
           fld  = WasmFieldLayout nm ty off' sz
       in go (off' + sz) (fld : acc) rest
 
+-- | Place arrays consecutively (each 8-byte aligned) starting at an offset.
+placeArrays :: Int -> [(String, KType, Int)] -> ([WasmArrayLayout], Int)
+placeArrays start = go start []
+  where
+    go !off acc [] = (reverse acc, alignUp 8 off)
+    go !off acc ((nm, ty, n) : rest) =
+      let off' = alignUp 8 off
+          sz   = kTypeByteSize ty
+      in go (off' + n * sz) (WasmArrayLayout nm ty off' n sz : acc) rest
+
 -- | Compute the deterministic linear memory layout for a 'KernelSpec'.
 computeWasmLayout :: KernelSpec -> WasmLayout
 computeWasmLayout spec =
-  let (stFields, stBytes)   = layoutFields [ (krName r, krType r) | r <- ksRegs spec ]
+  let (stFields, regBytes)  = layoutFields [ (krName r, krType r) | r <- ksRegs spec ]
+      (memLs, stBytes)      = placeArrays regBytes [ (kmName m, kmType m, kmSize m) | m <- ksMems spec ]
       (inFields, inBytes)   = layoutFields [ (kfName f, kfType f) | f <- ksInputs spec ]
       (outFields, outBytes) = layoutFields [ (koName o, koType o) | o <- ksOutputs spec ]
       stOff  = 0
       inOff  = stOff + stBytes
       outOff = inOff + inBytes
-      total  = outOff + outBytes
+      scratchOff = outOff + outBytes
+      bufPorts = [ (k, fromIntegral hi - fromIntegral lo)
+                 | (k, WriteLoopBuffered, p) <- zip3 [0 :: Int ..] (kernelWriteModes spec) (ksWrites spec)
+                 , Just (KRange _ lo hi) <- [kpRange p]
+                 , hi > lo ]
+      (scratch, scratchEnd) = foldl (\(acc, off) (k, len) -> (acc ++ [(k, off)], off + 16 * len)) ([], scratchOff) bufPorts
+      dataOff = scratchEnd
+      (romLs, romEnd)   = placeArrays dataOff [ (kroName r, kroType r, length (kroValues r)) | r <- ksRoms spec ]
+      (initLs, dataEnd) = placeArrays romEnd [ (kmName m, kmType m, kmSize m) | m <- ksMems spec, KMemList _ <- [kmInit m] ]
+      total  = dataEnd
       pages  = max 1 ((total + 65535) `div` 65536)
   in WasmLayout
        { wlStateFields = stFields
@@ -133,6 +200,14 @@ computeWasmLayout spec =
        , wlOutOffset   = outOff
        , wlOutBytes    = outBytes
        , wlMemoryPages = pages
+       , wlMems        = memLs
+       , wlRoms        = romLs
+       , wlMemInits    = initLs
+       , wlScratch     = scratch
+       , wlScratchOffset = scratchOff
+       , wlScratchBytes  = scratchEnd - scratchOff
+       , wlDataOffset    = dataOff
+       , wlDataBytes     = dataEnd - dataOff
        }
 
 --------------------------------------------------------------------------------
@@ -164,6 +239,11 @@ data WInstr
   | WI32Const !Int32
   | WI64Const !Int64
   | WF64Const !Double
+  | WBlock !WBlockType ![WInstr]
+  | WLoop !WBlockType ![WInstr]
+  | WBr !Int
+  | WBrIf !Int
+  | WI32LtU
   | WI32Eqz | WI32Eq | WI32Ne | WI32LtS | WI32GtS | WI32LeS | WI32GeS
   | WI64Eqz | WI64Eq | WI64Ne | WI64LtS | WI64LtU | WI64GtS | WI64GtU | WI64LeS | WI64GeS | WI64GeU
   | WF64Eq | WF64Ne | WF64Lt | WF64Gt | WF64Le | WF64Ge
@@ -230,11 +310,19 @@ kTypeToWVal KF64         = WF64
 -- | Validate and compile a 'KernelSpec' into a WebAssembly 1.0 binary, WAT
 -- listing, TypeScript declaration file, and zero-dependency ES-module wrapper.
 emitWasm :: KernelSpec -> Either [String] WasmOutput
-emitWasm rawSpec = do
-  spec <- validateKernel rawSpec
+emitWasm = emitWasmWithValidation defaultValidateOptions
+
+-- | 'emitWasm' validating with explicit 'KValidateOptions' (e.g. to raise the
+-- state size cap for kernels with large memories).
+emitWasmWithValidation :: KValidateOptions -> KernelSpec -> Either [String] WasmOutput
+emitWasmWithValidation vopts rawSpec = do
+  spec <- validateKernelWith vopts rawSpec
   let layout   = computeWasmLayout spec
       initFunc = buildInitFunc spec layout
   stepFunc <- buildStepFunc spec layout
+  if wlMemoryPages layout > 65536
+    then Left ["Wasm codegen: linear memory of " ++ show (wlMemoryPages layout) ++ " pages exceeds the 4 GiB limit"]
+    else Right ()
   let ptrFuncs =
         [ WFuncDef "state_ptr"   (Just "state_ptr")   (WFuncSig [] [WI32]) [] [WI32Const (fromIntegral (wlStateOffset layout))]
         , WFuncDef "state_bytes" (Just "state_bytes") (WFuncSig [] [WI32]) [] [WI32Const (fromIntegral (wlStateBytes layout))]
@@ -242,8 +330,9 @@ emitWasm rawSpec = do
         , WFuncDef "out_ptr"     (Just "out_ptr")     (WFuncSig [] [WI32]) [] [WI32Const (fromIntegral (wlOutOffset layout))]
         ]
       allFuncs = runtimeHelperFuncs ++ [initFunc, stepFunc] ++ ptrFuncs
-      wasmBytes = encodeWasmModule (wlMemoryPages layout) allFuncs
-      watText   = renderWatModule (wlMemoryPages layout) allFuncs
+      dataSeg   = buildDataSegment spec layout
+      wasmBytes = encodeWasmModule (wlMemoryPages layout) allFuncs dataSeg
+      watText   = renderWatModule (wlMemoryPages layout) allFuncs dataSeg
       tsDecl    = renderTsDecl spec
       jsWrap    = renderJsWrapper spec layout
   Right WasmOutput
@@ -270,7 +359,89 @@ buildInitFunc spec layout =
               ++ [ storeInstr (krType r) ]
         | r <- ksRegs spec
         ]
-  in WFuncDef "init" (Just "init") (WFuncSig [] []) [] body
+      initImg = Map.fromList [ (waName a, a) | a <- wlMemInits layout ]
+      memBody = concat
+        [ case kmInit m of
+            KMemFill v -> countedLoop 0 0 (fromIntegral (kmSize m))
+              ([WLocalGet 0] ++ elemAddr a ++ emitLit v ++ [storeAt (kmType m) (waOffset a)])
+            KMemList _ -> case Map.lookup (kmName m) initImg of
+              Nothing  -> []
+              Just img -> countedLoop 0 0 (fromIntegral (kmSize m))
+                ([WLocalGet 0] ++ elemAddr a ++ [WLocalGet 0] ++ elemAddr img
+                 ++ loadAt (kmType m) (waOffset img) ++ [storeAt (kmType m) (waOffset a)])
+        | (m, a) <- zip (ksMems spec) (wlMems layout)
+        ]
+      locals = if null (ksMems spec) then [] else [WI32]
+  in WFuncDef "init" (Just "init") (WFuncSig [] []) locals (body ++ memBody)
+
+-- | Shift an element index (on the stack) into a byte offset.
+elemAddr :: WasmArrayLayout -> [WInstr]
+elemAddr a = [WI32Const (if waElemSize a == 8 then 3 else 2), WI32Shl]
+
+-- | @for (local[i] = lo; local[i] < hi; ++local[i]) body@ as block / loop / br_if.
+countedLoop :: Int -> Int32 -> Int32 -> [WInstr] -> [WInstr]
+countedLoop i lo hi body =
+  [ WI32Const lo, WLocalSet i
+  , WBlock BVoid
+      [ WLoop BVoid
+          ( [ WLocalGet i, WI32Const hi, WI32GeS, WBrIf 1 ]
+            ++ body
+            ++ [ WLocalGet i, WI32Const 1, WI32Add, WLocalSet i, WBr 0 ] )
+      ]
+  ]
+
+-- | Bytes of the active data segment (ROM tables and memory init images).
+buildDataSegment :: KernelSpec -> WasmLayout -> Maybe (Int, BL.ByteString)
+buildDataSegment spec layout
+  | wlDataBytes layout == 0 = Nothing
+  | otherwise =
+      let base = wlDataOffset layout
+          arrays = [ (a, kroValues r) | (a, r) <- zip (wlRoms layout) (ksRoms spec) ]
+                   ++ [ (a, vs) | a <- wlMemInits layout, m <- ksMems spec, kmName m == waName a, KMemList vs <- [kmInit m] ]
+          chunk (a, vs) = (waOffset a - base, BB.toLazyByteString (mconcat (map elemBytes vs)))
+          assemble _ [] acc = acc
+          assemble pos ((off, bs) : rest) acc =
+            let padding = BL.replicate (fromIntegral (off - pos)) 0
+            in assemble (off + fromIntegral (BL.length bs)) rest (acc <> padding <> bs)
+          blob = assemble 0 (map chunk arrays) BL.empty
+          blob' = blob <> BL.replicate (fromIntegral (wlDataBytes layout) - BL.length blob) 0
+      in Just (base, blob')
+  where
+    elemBytes (VBool b)       = BB.int32LE (if b then 1 else 0)
+    elemBytes (VI32 n)        = BB.int32LE n
+    elemBytes (VEnum _ t)     = BB.int32LE t
+    elemBytes (VI64 n)        = BB.int64LE n
+    elemBytes (VFixed64 _ n)  = BB.int64LE n
+    elemBytes (VF64 d)        = BB.word64LE (castDoubleToWord64 d)
+
+-- | Wasm compilation monad: allocates fresh function locals (beyond the
+-- wire / next-register locals) for v2 constructs.
+data WCState = WCState
+  { wcNext :: !Int
+  , wcNew  :: [WValType]  -- ^ allocated local types, reversed
+  }
+
+type WC = StateT WCState (Either [String])
+
+wfail :: [String] -> WC a
+wfail = lift . Left
+
+freshLocal :: WValType -> WC Int
+freshLocal t = do
+  st <- get
+  put st { wcNext = wcNext st + 1, wcNew = t : wcNew st }
+  pure (wcNext st)
+
+-- | Static compilation environment of the step function.
+data CEnv = CEnv
+  { ceSpec   :: !KernelSpec
+  , ceIn     :: !(Map String Int)                   -- ^ input offsets
+  , ceSt     :: !(Map String Int)                   -- ^ register offsets
+  , ceWires  :: !(Map String Int)                   -- ^ wire locals
+  , ceMems   :: !(Map String (WasmArrayLayout, KVal))
+  , ceRoms   :: !(Map String (WasmArrayLayout, KVal))
+  , ceLocals :: !(Map String (Int, KType))          -- ^ scoped locals (fold / forall)
+  }
 
 buildStepFunc :: KernelSpec -> WasmLayout -> Either [String] WFuncDef
 buildStepFunc spec layout = do
@@ -287,50 +458,129 @@ buildStepFunc spec layout = do
       wireIdxMap = Map.fromList [ (nm, idx) | (nm, idx, _) <- wireLocalsList ]
       regIdxMap  = Map.fromList [ (nm, idx) | (nm, idx, _) <- regLocalsList ]
       locals     = [ vt | (_, _, vt) <- wireLocalsList ] ++ [ vt | (_, _, vt) <- regLocalsList ]
+      env = CEnv
+        { ceSpec   = spec
+        , ceIn     = inOffMap
+        , ceSt     = stOffMap
+        , ceWires  = wireIdxMap
+        , ceMems   = Map.fromList [ (kmName m, (a, kmDefault m)) | (m, a) <- zip (ksMems spec) (wlMems layout) ]
+        , ceRoms   = Map.fromList [ (kroName r, (a, kroDefault r)) | (r, a) <- zip (ksRoms spec) (wlRoms layout) ]
+        , ceLocals = Map.empty
+        }
+      scratchMap = Map.fromList (wlScratch layout)
 
-  -- Phase 1: acyclic combinational wires
-  wireInstrs <- concat <$> mapM
-    (\w -> do
-      e <- compileExpr spec inOffMap stOffMap wireIdxMap (kwExpr w)
-      case Map.lookup (kwName w) wireIdxMap of
-        Nothing  -> Left ["Wasm codegen: missing local for wire " ++ kwName w]
-        Just idx -> Right (e ++ [WLocalSet idx]))
-    (ksWires spec)
+      gen = do
+        -- Phase 1: acyclic combinational wires
+        wireInstrs <- concat <$> mapM
+          (\w -> do
+            e <- compileExpr env (kwExpr w)
+            case Map.lookup (kwName w) wireIdxMap of
+              Nothing  -> wfail ["Wasm codegen: missing local for wire " ++ kwName w]
+              Just idx -> pure (e ++ [WLocalSet idx]))
+          (ksWires spec)
 
-  -- Phase 2a: outputs (stored directly into output region)
-  outInstrs <- concat <$> mapM
-    (\o -> do
-      e <- compileExpr spec inOffMap stOffMap wireIdxMap (koExpr o)
-      case Map.lookup (koName o) outOffMap of
-        Nothing  -> Left ["Wasm codegen: missing offset for output " ++ koName o]
-        Just off -> Right ([WI32Const (fromIntegral off)] ++ e ++ [storeInstr (koType o)]))
-    (ksOutputs spec)
+        -- Phase 2a: outputs (stored directly into output region)
+        outInstrs <- concat <$> mapM
+          (\o -> do
+            e <- compileExpr env (koExpr o)
+            case Map.lookup (koName o) outOffMap of
+              Nothing  -> wfail ["Wasm codegen: missing offset for output " ++ koName o]
+              Just off -> pure ([WI32Const (fromIntegral off)] ++ e ++ [storeInstr (koType o)]))
+          (ksOutputs spec)
 
-  -- Phase 2b: synchronous next-register values into temporaries
-  nextRegInstrs <- concat <$> mapM
-    (\r -> do
-      e <- compileExpr spec inOffMap stOffMap wireIdxMap (krNext r)
-      case Map.lookup (krName r) regIdxMap of
-        Nothing  -> Left ["Wasm codegen: missing local for next reg " ++ krName r]
-        Just idx -> Right (e ++ [WLocalSet idx]))
-    (ksRegs spec)
+        -- Phase 2b: synchronous next-register values into temporaries
+        nextRegInstrs <- concat <$> mapM
+          (\r -> do
+            e <- compileExpr env (krNext r)
+            case Map.lookup (krName r) regIdxMap of
+              Nothing  -> wfail ["Wasm codegen: missing local for next reg " ++ krName r]
+              Just idx -> pure (e ++ [WLocalSet idx]))
+          (ksRegs spec)
 
-  -- Phase 2c: atomic state commit into linear memory
-  commitInstrs <- concat <$> mapM
-    (\r ->
-      case (Map.lookup (krName r) stOffMap, Map.lookup (krName r) regIdxMap) of
-        (Just off, Just idx) ->
-          Right [WI32Const (fromIntegral off), WLocalGet idx, storeInstr (krType r)]
-        _ -> Left ["Wasm codegen: missing state offset/local for reg " ++ krName r])
-    (ksRegs spec)
+        -- Phase 2b' / 2c': write ports (evaluation, then commit in declaration order)
+        ports <- zipWithM (compilePort env scratchMap) [0 :: Int ..] (zip (kernelWriteModes spec) (ksWrites spec))
 
+        -- Phase 2c: atomic state commit into linear memory
+        commitInstrs <- concat <$> mapM
+          (\r ->
+            case (Map.lookup (krName r) stOffMap, Map.lookup (krName r) regIdxMap) of
+              (Just off, Just idx) ->
+                pure [WI32Const (fromIntegral off), WLocalGet idx, storeInstr (krType r)]
+              _ -> wfail ["Wasm codegen: missing state offset/local for reg " ++ krName r])
+          (ksRegs spec)
+
+        pure (wireInstrs ++ outInstrs ++ nextRegInstrs ++ concatMap fst ports ++ concatMap snd ports ++ commitInstrs)
+
+  (body, wcst) <- runStateT gen (WCState (length locals) [])
   Right WFuncDef
     { wfFuncName   = "step"
     , wfExportName = Just "step"
     , wfSig        = WFuncSig [] []
-    , wfLocals     = locals
-    , wfBody       = wireInstrs ++ outInstrs ++ nextRegInstrs ++ commitInstrs
+    , wfLocals     = locals ++ reverse (wcNew wcst)
+    , wfBody       = body
     }
+
+-- | Compile one write port into (evaluation, commit) instruction lists.
+compilePort :: CEnv -> Map Int Int -> Int -> (KWriteMode, KWritePort) -> WC ([WInstr], [WInstr])
+compilePort env scratchMap k (mode, p) = do
+  (a, _) <- maybe (wfail ["Wasm codegen: unknown mem '" ++ kpMem p ++ "'"]) pure (Map.lookup (kpMem p) (ceMems env))
+  let ty  = waType a
+      n   = fromIntegral (waLength a) :: Int32
+      store = storeAt ty (waOffset a)
+      -- if (0 <= ix < n) mem[ix] = <val>
+      guardedStore ix valInstrs =
+        [ WLocalGet ix, WI32Const n, WI32LtU
+        , WIf BVoid ([WLocalGet ix] ++ elemAddr a ++ valInstrs ++ [store]) []
+        ]
+  case (mode, kpRange p) of
+    (_, Nothing) -> do
+      en  <- compileExpr env (kpWhen p)
+      idx <- compileExpr env (kpIdx p)
+      val <- compileExpr env (kpVal p)
+      lEn  <- freshLocal WI32
+      lIdx <- freshLocal WI32
+      lVal <- freshLocal (kTypeToWVal ty)
+      pure ( en ++ [WLocalSet lEn] ++ idx ++ [WLocalSet lIdx] ++ val ++ [WLocalSet lVal]
+           , [ WLocalGet lEn, WIf BVoid (guardedStore lIdx [WLocalGet lVal]) [] ] )
+    (_, Just (KRange _ lo hi)) | lo >= hi -> pure ([], [])
+    (WriteLoopBuffered, Just (KRange v lo hi)) -> do
+      base <- maybe (wfail ["Wasm codegen: missing scratch buffer for write port #" ++ show k]) pure (Map.lookup k scratchMap)
+      lv  <- freshLocal WI32
+      ptr <- freshLocal WI32
+      ix  <- freshLocal WI32
+      let env' = env { ceLocals = Map.insert v (lv, KI32) (ceLocals env) }
+      en  <- compileExpr env' (kpWhen p)
+      idx <- compileExpr env' (kpIdx p)
+      val <- compileExpr env' (kpVal p)
+      let advance = [ WLocalGet ptr, WI32Const 16, WI32Add, WLocalSet ptr ]
+          evalLoop =
+            [ WI32Const (fromIntegral base), WLocalSet ptr ]
+            ++ countedLoop lv lo hi
+                 ( [ WLocalGet ptr ] ++ en ++ [ WI32Store 0 ]
+                   ++ [ WLocalGet ptr ] ++ idx ++ [ WI32Store 4 ]
+                   ++ [ WLocalGet ptr ] ++ val ++ [ storeAt ty 8 ]
+                   ++ advance )
+          commitLoop =
+            [ WI32Const (fromIntegral base), WLocalSet ptr ]
+            ++ countedLoop lv lo hi
+                 ( [ WLocalGet ptr, WI32Load 0
+                   , WIf BVoid
+                       ( [ WLocalGet ptr, WI32Load 4, WLocalSet ix ]
+                         ++ guardedStore ix ([WLocalGet ptr] ++ loadAt ty 8) )
+                       []
+                   ]
+                   ++ advance )
+      pure (evalLoop, commitLoop)
+    (_, Just (KRange v lo hi)) -> do
+      lv <- freshLocal WI32
+      ix <- freshLocal WI32
+      let env' = env { ceLocals = Map.insert v (lv, KI32) (ceLocals env) }
+      en  <- compileExpr env' (kpWhen p)
+      idx <- compileExpr env' (kpIdx p)
+      val <- compileExpr env' (kpVal p)
+      pure ( []
+           , countedLoop lv lo hi
+               ( en ++ [ WIf BVoid (idx ++ [WLocalSet ix] ++ guardedStore ix val) [] ] ) )
 
 loadInstr :: KType -> [WInstr]
 loadInstr KBool        = [WI32Load 0, WI32Const 0, WI32Ne]
@@ -339,6 +589,24 @@ loadInstr (KEnum _ _)  = [WI32Load 0]
 loadInstr KI64         = [WI64Load 0]
 loadInstr (KFixed64 _) = [WI64Load 0]
 loadInstr KF64         = [WF64Load 0]
+
+-- | Load of a 'KType' value from @address + off@.
+loadAt :: KType -> Int -> [WInstr]
+loadAt KBool off        = [WI32Load off, WI32Const 0, WI32Ne]
+loadAt KI32 off         = [WI32Load off]
+loadAt (KEnum _ _) off  = [WI32Load off]
+loadAt KI64 off         = [WI64Load off]
+loadAt (KFixed64 _) off = [WI64Load off]
+loadAt KF64 off         = [WF64Load off]
+
+-- | Store of a 'KType' value to @address + off@.
+storeAt :: KType -> Int -> WInstr
+storeAt KBool off        = WI32Store off
+storeAt KI32 off         = WI32Store off
+storeAt (KEnum _ _) off  = WI32Store off
+storeAt KI64 off         = WI64Store off
+storeAt (KFixed64 _) off = WI64Store off
+storeAt KF64 off         = WF64Store off
 
 storeInstr :: KType -> WInstr
 storeInstr KBool        = WI32Store 0
@@ -357,63 +625,61 @@ emitLit (VFixed64 _ raw) = [WI64Const raw]
 emitLit (VF64 d)         = [WF64Const d]
 emitLit (VEnum _ tag)    = [WI32Const tag]
 
-compileExpr
-  :: KernelSpec
-  -> Map String Int -- ^ Input memory offsets
-  -> Map String Int -- ^ State memory offsets
-  -> Map String Int -- ^ Wire local indices
-  -> KExpr
-  -> Either [String] [WInstr]
-compileExpr spec inOffs stOffs wireLocals = go
+compileExpr :: CEnv -> KExpr -> WC [WInstr]
+compileExpr env = go
   where
+    spec       = ceSpec env
+    inOffs     = ceIn env
+    stOffs     = ceSt env
+    wireLocals = ceWires env
     inTypes  = Map.fromList [ (kfName f, kfType f) | f <- ksInputs spec ]
     regTypes = Map.fromList [ (krName r, krType r) | r <- ksRegs spec ]
 
-    infer e = case typecheckExpr spec e of
-      Left err -> Left [err]
-      Right t  -> Right t
+    infer e = case typecheckExprWith spec (Map.map snd (ceLocals env)) e of
+      Left err -> wfail [err]
+      Right t  -> pure t
 
-    go (ELit v) = Right (emitLit v)
+    go (ELit v) = pure (emitLit v)
     go (EIn nm) =
       case (Map.lookup nm inOffs, Map.lookup nm inTypes) of
-        (Just off, Just ty) -> Right (WI32Const (fromIntegral off) : loadInstr ty)
-        _                   -> Left ["Wasm codegen: unknown input '" ++ nm ++ "'"]
+        (Just off, Just ty) -> pure (WI32Const (fromIntegral off) : loadInstr ty)
+        _                   -> wfail ["Wasm codegen: unknown input '" ++ nm ++ "'"]
     go (EReg nm) =
       case (Map.lookup nm stOffs, Map.lookup nm regTypes) of
-        (Just off, Just ty) -> Right (WI32Const (fromIntegral off) : loadInstr ty)
-        _                   -> Left ["Wasm codegen: unknown register '" ++ nm ++ "'"]
+        (Just off, Just ty) -> pure (WI32Const (fromIntegral off) : loadInstr ty)
+        _                   -> wfail ["Wasm codegen: unknown register '" ++ nm ++ "'"]
     go (EVar nm) =
       case Map.lookup nm wireLocals of
-        Just idx -> Right [WLocalGet idx]
-        Nothing  -> Left ["Wasm codegen: unknown wire '" ++ nm ++ "'"]
+        Just idx -> pure [WLocalGet idx]
+        Nothing  -> wfail ["Wasm codegen: unknown wire '" ++ nm ++ "'"]
 
     go (EUnOp op x) = do
       tx <- infer x
       ex <- go x
       case op of
-        OpNot -> Right (ex ++ [WI32Eqz])
+        OpNot -> pure (ex ++ [WI32Eqz])
         OpNegWrap -> case tx of
-          KI32       -> Right ([WI32Const 0] ++ ex ++ [WI32Sub])
-          KI64       -> Right ([WI64Const 0] ++ ex ++ [WI64Sub])
-          KFixed64 _ -> Right ([WI64Const 0] ++ ex ++ [WI64Sub])
-          KF64       -> Right (ex ++ [WF64Neg])
-          _          -> Left ["Wasm codegen: invalid OpNegWrap type " ++ show tx]
+          KI32       -> pure ([WI32Const 0] ++ ex ++ [WI32Sub])
+          KI64       -> pure ([WI64Const 0] ++ ex ++ [WI64Sub])
+          KFixed64 _ -> pure ([WI64Const 0] ++ ex ++ [WI64Sub])
+          KF64       -> pure (ex ++ [WF64Neg])
+          _          -> wfail ["Wasm codegen: invalid OpNegWrap type " ++ show tx]
         OpNegSat -> case tx of
-          KI32       -> Right (ex ++ [WCall fnI32NegSat])
-          KI64       -> Right (ex ++ [WCall fnI64NegSat])
-          KFixed64 _ -> Right (ex ++ [WCall fnI64NegSat])
-          KF64       -> Right (ex ++ [WF64Neg])
-          _          -> Left ["Wasm codegen: invalid OpNegSat type " ++ show tx]
+          KI32       -> pure (ex ++ [WCall fnI32NegSat])
+          KI64       -> pure (ex ++ [WCall fnI64NegSat])
+          KFixed64 _ -> pure (ex ++ [WCall fnI64NegSat])
+          KF64       -> pure (ex ++ [WF64Neg])
+          _          -> wfail ["Wasm codegen: invalid OpNegSat type " ++ show tx]
         OpAbsSat -> case tx of
-          KI32       -> Right (ex ++ [WCall fnI32AbsSat])
-          KI64       -> Right (ex ++ [WCall fnI64AbsSat])
-          KFixed64 _ -> Right (ex ++ [WCall fnI64AbsSat])
-          KF64       -> Right (ex ++ [WF64Abs])
-          _          -> Left ["Wasm codegen: invalid OpAbsSat type " ++ show tx]
-        OpI32ToI64 -> Right (ex ++ [WI64ExtendI32S])
-        OpI64ToI32 -> Right (ex ++ [WI32WrapI64])
-        OpI64ToF64 -> Right (ex ++ [WF64ConvertI64S])
-        OpEnumTag  -> Right ex -- enums are already i32 tags
+          KI32       -> pure (ex ++ [WCall fnI32AbsSat])
+          KI64       -> pure (ex ++ [WCall fnI64AbsSat])
+          KFixed64 _ -> pure (ex ++ [WCall fnI64AbsSat])
+          KF64       -> pure (ex ++ [WF64Abs])
+          _          -> wfail ["Wasm codegen: invalid OpAbsSat type " ++ show tx]
+        OpI32ToI64 -> pure (ex ++ [WI64ExtendI32S])
+        OpI64ToI32 -> pure (ex ++ [WI32WrapI64])
+        OpI64ToF64 -> pure (ex ++ [WF64ConvertI64S])
+        OpEnumTag  -> pure ex -- enums are already i32 tags
 
     go (EBinOp op x y) = do
       tx <- infer x
@@ -422,118 +688,146 @@ compileExpr spec inOffs stOffs wireLocals = go
       let xy = ex ++ ey
       case op of
         OpAddWrap -> case tx of
-          KI32       -> Right (xy ++ [WI32Add])
-          KI64       -> Right (xy ++ [WI64Add])
-          KFixed64 _ -> Right (xy ++ [WI64Add])
-          _          -> Left ["Wasm codegen: invalid OpAddWrap type " ++ show tx]
+          KI32       -> pure (xy ++ [WI32Add])
+          KI64       -> pure (xy ++ [WI64Add])
+          KFixed64 _ -> pure (xy ++ [WI64Add])
+          _          -> wfail ["Wasm codegen: invalid OpAddWrap type " ++ show tx]
         OpSubWrap -> case tx of
-          KI32       -> Right (xy ++ [WI32Sub])
-          KI64       -> Right (xy ++ [WI64Sub])
-          KFixed64 _ -> Right (xy ++ [WI64Sub])
-          _          -> Left ["Wasm codegen: invalid OpSubWrap type " ++ show tx]
+          KI32       -> pure (xy ++ [WI32Sub])
+          KI64       -> pure (xy ++ [WI64Sub])
+          KFixed64 _ -> pure (xy ++ [WI64Sub])
+          _          -> wfail ["Wasm codegen: invalid OpSubWrap type " ++ show tx]
         OpMulWrap -> case tx of
-          KI32 -> Right (xy ++ [WI32Mul])
-          KI64 -> Right (xy ++ [WI64Mul])
-          _    -> Left ["Wasm codegen: invalid OpMulWrap type " ++ show tx]
+          KI32 -> pure (xy ++ [WI32Mul])
+          KI64 -> pure (xy ++ [WI64Mul])
+          _    -> wfail ["Wasm codegen: invalid OpMulWrap type " ++ show tx]
         OpAddSat -> case tx of
-          KI32       -> Right (xy ++ [WCall fnI32AddSat])
-          KI64       -> Right (xy ++ [WCall fnI64AddSat])
-          KFixed64 _ -> Right (xy ++ [WCall fnI64AddSat])
-          _          -> Left ["Wasm codegen: invalid OpAddSat type " ++ show tx]
+          KI32       -> pure (xy ++ [WCall fnI32AddSat])
+          KI64       -> pure (xy ++ [WCall fnI64AddSat])
+          KFixed64 _ -> pure (xy ++ [WCall fnI64AddSat])
+          _          -> wfail ["Wasm codegen: invalid OpAddSat type " ++ show tx]
         OpSubSat -> case tx of
-          KI32       -> Right (xy ++ [WCall fnI32SubSat])
-          KI64       -> Right (xy ++ [WCall fnI64SubSat])
-          KFixed64 _ -> Right (xy ++ [WCall fnI64SubSat])
-          _          -> Left ["Wasm codegen: invalid OpSubSat type " ++ show tx]
+          KI32       -> pure (xy ++ [WCall fnI32SubSat])
+          KI64       -> pure (xy ++ [WCall fnI64SubSat])
+          KFixed64 _ -> pure (xy ++ [WCall fnI64SubSat])
+          _          -> wfail ["Wasm codegen: invalid OpSubSat type " ++ show tx]
         OpMulSat -> case tx of
-          KI32 -> Right (xy ++ [WCall fnI32MulSat])
-          KI64 -> Right (xy ++ [WCall fnI64MulSat])
-          _    -> Left ["Wasm codegen: invalid OpMulSat type " ++ show tx]
+          KI32 -> pure (xy ++ [WCall fnI32MulSat])
+          KI64 -> pure (xy ++ [WCall fnI64MulSat])
+          _    -> wfail ["Wasm codegen: invalid OpMulSat type " ++ show tx]
         OpSafeQuot -> case tx of
-          KI32 -> Right (xy ++ [WCall fnI32SafeQuot])
-          KI64 -> Right (xy ++ [WCall fnI64SafeQuot])
-          _    -> Left ["Wasm codegen: invalid OpSafeQuot type " ++ show tx]
+          KI32 -> pure (xy ++ [WCall fnI32SafeQuot])
+          KI64 -> pure (xy ++ [WCall fnI64SafeQuot])
+          _    -> wfail ["Wasm codegen: invalid OpSafeQuot type " ++ show tx]
         OpSafeRem -> case tx of
-          KI32 -> Right (xy ++ [WCall fnI32SafeRem])
-          KI64 -> Right (xy ++ [WCall fnI64SafeRem])
-          _    -> Left ["Wasm codegen: invalid OpSafeRem type " ++ show tx]
+          KI32 -> pure (xy ++ [WCall fnI32SafeRem])
+          KI64 -> pure (xy ++ [WCall fnI64SafeRem])
+          _    -> wfail ["Wasm codegen: invalid OpSafeRem type " ++ show tx]
         OpBitAnd -> case tx of
-          KI32 -> Right (xy ++ [WI32And])
-          KI64 -> Right (xy ++ [WI64And])
-          _    -> Left ["Wasm codegen: invalid OpBitAnd type " ++ show tx]
+          KI32 -> pure (xy ++ [WI32And])
+          KI64 -> pure (xy ++ [WI64And])
+          _    -> wfail ["Wasm codegen: invalid OpBitAnd type " ++ show tx]
         OpBitOr -> case tx of
-          KI32 -> Right (xy ++ [WI32Or])
-          KI64 -> Right (xy ++ [WI64Or])
-          _    -> Left ["Wasm codegen: invalid OpBitOr type " ++ show tx]
+          KI32 -> pure (xy ++ [WI32Or])
+          KI64 -> pure (xy ++ [WI64Or])
+          _    -> wfail ["Wasm codegen: invalid OpBitOr type " ++ show tx]
         OpBitXor -> case tx of
-          KI32 -> Right (xy ++ [WI32Xor])
-          KI64 -> Right (xy ++ [WI64Xor])
-          _    -> Left ["Wasm codegen: invalid OpBitXor type " ++ show tx]
+          KI32 -> pure (xy ++ [WI32Xor])
+          KI64 -> pure (xy ++ [WI64Xor])
+          _    -> wfail ["Wasm codegen: invalid OpBitXor type " ++ show tx]
         OpShl -> case tx of
-          KI32 -> Right (xy ++ [WI32Shl])
-          KI64 -> Right (xy ++ [WI64Shl])
-          _    -> Left ["Wasm codegen: invalid OpShl type " ++ show tx]
+          KI32 -> pure (xy ++ [WI32Shl])
+          KI64 -> pure (xy ++ [WI64Shl])
+          _    -> wfail ["Wasm codegen: invalid OpShl type " ++ show tx]
         OpShrLogical -> case tx of
-          KI32 -> Right (xy ++ [WI32ShrU])
-          KI64 -> Right (xy ++ [WI64ShrU])
-          _    -> Left ["Wasm codegen: invalid OpShrLogical type " ++ show tx]
+          KI32 -> pure (xy ++ [WI32ShrU])
+          KI64 -> pure (xy ++ [WI64ShrU])
+          _    -> wfail ["Wasm codegen: invalid OpShrLogical type " ++ show tx]
         OpShrArith -> case tx of
-          KI32 -> Right (xy ++ [WI32ShrS])
-          KI64 -> Right (xy ++ [WI64ShrS])
-          _    -> Left ["Wasm codegen: invalid OpShrArith type " ++ show tx]
+          KI32 -> pure (xy ++ [WI32ShrS])
+          KI64 -> pure (xy ++ [WI64ShrS])
+          _    -> wfail ["Wasm codegen: invalid OpShrArith type " ++ show tx]
         OpFixedMulSat sc ->
-          Right (xy ++ [WI64Const sc, WCall fnFixedMulSat])
-        OpFAdd -> Right (xy ++ [WF64Add])
-        OpFSub -> Right (xy ++ [WF64Sub])
-        OpFMul -> Right (xy ++ [WF64Mul])
-        OpFDiv -> Right (xy ++ [WF64Div])
+          pure (xy ++ [WI64Const sc, WCall fnFixedMulSat])
+        OpFAdd -> pure (xy ++ [WF64Add])
+        OpFSub -> pure (xy ++ [WF64Sub])
+        OpFMul -> pure (xy ++ [WF64Mul])
+        OpFDiv -> pure (xy ++ [WF64Div])
         OpMin  -> case tx of
-          KI32       -> Right (xy ++ [WCall fnI32Min])
-          KI64       -> Right (xy ++ [WCall fnI64Min])
-          KFixed64 _ -> Right (xy ++ [WCall fnI64Min])
-          KF64       -> Right (xy ++ [WCall fnF64Min])
-          _          -> Left ["Wasm codegen: invalid OpMin type " ++ show tx]
+          KI32       -> pure (xy ++ [WCall fnI32Min])
+          KI64       -> pure (xy ++ [WCall fnI64Min])
+          KFixed64 _ -> pure (xy ++ [WCall fnI64Min])
+          KF64       -> pure (xy ++ [WCall fnF64Min])
+          _          -> wfail ["Wasm codegen: invalid OpMin type " ++ show tx]
         OpMax  -> case tx of
-          KI32       -> Right (xy ++ [WCall fnI32Max])
-          KI64       -> Right (xy ++ [WCall fnI64Max])
-          KFixed64 _ -> Right (xy ++ [WCall fnI64Max])
-          KF64       -> Right (xy ++ [WCall fnF64Max])
-          _          -> Left ["Wasm codegen: invalid OpMax type " ++ show tx]
+          KI32       -> pure (xy ++ [WCall fnI32Max])
+          KI64       -> pure (xy ++ [WCall fnI64Max])
+          KFixed64 _ -> pure (xy ++ [WCall fnI64Max])
+          KF64       -> pure (xy ++ [WCall fnF64Max])
+          _          -> wfail ["Wasm codegen: invalid OpMax type " ++ show tx]
         OpEq -> case kTypeToWVal tx of
-          WI32 -> Right (xy ++ [WI32Eq])
-          WI64 -> Right (xy ++ [WI64Eq])
-          WF64 -> Right (xy ++ [WF64Eq])
+          WI32 -> pure (xy ++ [WI32Eq])
+          WI64 -> pure (xy ++ [WI64Eq])
+          WF64 -> pure (xy ++ [WF64Eq])
         OpNe -> case kTypeToWVal tx of
-          WI32 -> Right (xy ++ [WI32Ne])
-          WI64 -> Right (xy ++ [WI64Ne])
-          WF64 -> Right (xy ++ [WF64Ne])
+          WI32 -> pure (xy ++ [WI32Ne])
+          WI64 -> pure (xy ++ [WI64Ne])
+          WF64 -> pure (xy ++ [WF64Ne])
         OpLt -> case kTypeToWVal tx of
-          WI32 -> Right (xy ++ [WI32LtS])
-          WI64 -> Right (xy ++ [WI64LtS])
-          WF64 -> Right (xy ++ [WF64Lt])
+          WI32 -> pure (xy ++ [WI32LtS])
+          WI64 -> pure (xy ++ [WI64LtS])
+          WF64 -> pure (xy ++ [WF64Lt])
         OpLe -> case kTypeToWVal tx of
-          WI32 -> Right (xy ++ [WI32LeS])
-          WI64 -> Right (xy ++ [WI64LeS])
-          WF64 -> Right (xy ++ [WF64Le])
+          WI32 -> pure (xy ++ [WI32LeS])
+          WI64 -> pure (xy ++ [WI64LeS])
+          WF64 -> pure (xy ++ [WF64Le])
         OpGt -> case kTypeToWVal tx of
-          WI32 -> Right (xy ++ [WI32GtS])
-          WI64 -> Right (xy ++ [WI64GtS])
-          WF64 -> Right (xy ++ [WF64Gt])
+          WI32 -> pure (xy ++ [WI32GtS])
+          WI64 -> pure (xy ++ [WI64GtS])
+          WF64 -> pure (xy ++ [WF64Gt])
         OpGe -> case kTypeToWVal tx of
-          WI32 -> Right (xy ++ [WI32GeS])
-          WI64 -> Right (xy ++ [WI64GeS])
-          WF64 -> Right (xy ++ [WF64Ge])
-        OpAnd -> Right (xy ++ [WI32And])
-        OpOr  -> Right (xy ++ [WI32Or])
+          WI32 -> pure (xy ++ [WI32GeS])
+          WI64 -> pure (xy ++ [WI64GeS])
+          WF64 -> pure (xy ++ [WF64Ge])
+        OpAnd -> pure (xy ++ [WI32And])
+        OpOr  -> pure (xy ++ [WI32Or])
 
     go (EIf c t f) = do
       tt <- infer t
       ec <- go c
       et <- go t
       ef <- go f
-      Right (ec ++ [WIf (BVal (kTypeToWVal tt)) et ef])
+      pure (ec ++ [WIf (BVal (kTypeToWVal tt)) et ef])
 
     go (EClamp x lo hi) = go (EBinOp OpMin (EBinOp OpMax x lo) hi)
+
+    go (EMemRead m ix) = case Map.lookup m (ceMems env) of
+      Nothing        -> wfail ["Wasm codegen: unknown mem '" ++ m ++ "'"]
+      Just (a, dflt) -> arrayRead a dflt ix
+    go (ERomRead r ix) = case Map.lookup r (ceRoms env) of
+      Nothing        -> wfail ["Wasm codegen: unknown rom '" ++ r ++ "'"]
+      Just (a, dflt) -> arrayRead a dflt ix
+    go (ELocal nm) = case Map.lookup nm (ceLocals env) of
+      Just (idx, _) -> pure [WLocalGet idx]
+      Nothing       -> wfail ["Wasm codegen: unbound local '" ++ nm ++ "'"]
+    go (EFold (KRange v lo hi) acc accT ini body) = do
+      eInit <- go ini
+      lv <- freshLocal WI32
+      la <- freshLocal (kTypeToWVal accT)
+      let env' = env { ceLocals = Map.insert acc (la, accT) (Map.insert v (lv, KI32) (ceLocals env)) }
+      eBody <- compileExpr env' body
+      pure ( eInit ++ [WLocalSet la]
+             ++ countedLoop lv lo hi (eBody ++ [WLocalSet la])
+             ++ [WLocalGet la] )
+
+    -- Total read: (idx <u n) ? load(base + idx * size) : default
+    arrayRead a dflt ix = do
+      ei <- go ix
+      t  <- freshLocal WI32
+      pure ( ei ++ [ WLocalSet t, WLocalGet t, WI32Const (fromIntegral (waLength a)), WI32LtU
+                   , WIf (BVal (kTypeToWVal (waType a)))
+                       ([WLocalGet t] ++ elemAddr a ++ loadAt (waType a) (waOffset a))
+                       (emitLit dflt) ] )
 
 --------------------------------------------------------------------------------
 -- Built-In Zero-Trap Runtime Helper Functions (Indices 0 .. 22)
@@ -765,8 +1059,8 @@ runtimeHelperFuncs =
 -- WebAssembly 1.0 Binary Encoder
 --------------------------------------------------------------------------------
 
-encodeWasmModule :: Int -> [WFuncDef] -> BL.ByteString
-encodeWasmModule memPages funcs =
+encodeWasmModule :: Int -> [WFuncDef] -> Maybe (Int, BL.ByteString) -> BL.ByteString
+encodeWasmModule memPages funcs dataSeg =
   let (sigs, sigIdxMap) = dedupSigs (map wfSig funcs)
       typeSec  = encodeSection 1 (encodeVec (map encodeFuncSig sigs))
       funcSec  = encodeSection 3 (encodeVec [ encodeULEB (fromIntegral (sigIdxMap Map.! wfSig f)) | f <- funcs ])
@@ -778,9 +1072,14 @@ encodeWasmModule memPages funcs =
                     ]
       expSec   = encodeSection 7 (encodeVec exports)
       codeSec  = encodeSection 10 (encodeVec (map encodeCodeBody funcs))
+      dataSec  = case dataSeg of
+        Nothing -> mempty
+        Just (off, bytes) -> encodeSection 11 (encodeVec
+          [ BB.word8 0x00 <> BB.word8 0x41 <> encodeSLEB (toInteger off) <> BB.word8 0x0B
+            <> encodeULEB (fromIntegral (BL.length bytes)) <> BB.lazyByteString bytes ])
       header   = BB.word8 0x00 <> BB.word8 0x61 <> BB.word8 0x73 <> BB.word8 0x6D
                  <> BB.word8 0x01 <> BB.word8 0x00 <> BB.word8 0x00 <> BB.word8 0x00
-  in BB.toLazyByteString (header <> typeSec <> funcSec <> memSec <> expSec <> codeSec)
+  in BB.toLazyByteString (header <> typeSec <> funcSec <> memSec <> expSec <> codeSec <> dataSec)
 
 dedupSigs :: [WFuncSig] -> ([WFuncSig], Map WFuncSig Int)
 dedupSigs = go [] Map.empty
@@ -841,6 +1140,13 @@ encodeInstr (WIf bt th el) =
   BB.word8 0x04 <> encodeBlockType bt <> mconcat (map encodeInstr th)
   <> (if null el then mempty else BB.word8 0x05 <> mconcat (map encodeInstr el))
   <> BB.word8 0x0B
+encodeInstr (WBlock bt body) =
+  BB.word8 0x02 <> encodeBlockType bt <> mconcat (map encodeInstr body) <> BB.word8 0x0B
+encodeInstr (WLoop bt body) =
+  BB.word8 0x03 <> encodeBlockType bt <> mconcat (map encodeInstr body) <> BB.word8 0x0B
+encodeInstr (WBr d)         = BB.word8 0x0C <> encodeULEB (fromIntegral d)
+encodeInstr (WBrIf d)       = BB.word8 0x0D <> encodeULEB (fromIntegral d)
+encodeInstr WI32LtU         = BB.word8 0x49
 encodeInstr WReturn         = BB.word8 0x0F
 encodeInstr (WCall idx)     = BB.word8 0x10 <> encodeULEB (fromIntegral idx)
 encodeInstr WSelect         = BB.word8 0x1B
@@ -938,15 +1244,21 @@ encodeSLEB = go
 -- Human-Readable WAT Renderer
 --------------------------------------------------------------------------------
 
-renderWatModule :: Int -> [WFuncDef] -> String
-renderWatModule memPages funcs =
+renderWatModule :: Int -> [WFuncDef] -> Maybe (Int, BL.ByteString) -> String
+renderWatModule memPages funcs dataSeg =
   unlines $
     [ ";; Generated by AFSM.Codegen.Wasm — DO NOT EDIT"
     , "(module"
     , "  (memory (export \"memory\") " ++ show memPages ++ ")"
     ]
     ++ map (renderWatFunc funcs) funcs
+    ++ (case dataSeg of
+          Nothing -> []
+          Just (off, bytes) ->
+            [ "  (data (i32.const " ++ show off ++ ") \"" ++ concatMap watByte (BL.unpack bytes) ++ "\")" ])
     ++ [")"]
+  where
+    watByte b = let h = showHex b "" in '\\' : (if length h < 2 then '0' : h else h)
 
 watValType :: WValType -> String
 watValType WI32 = "i32"
@@ -982,6 +1294,15 @@ renderWatInstr allFuncs ind instr =
             ++ concatMap (renderWatInstr allFuncs (ind + 2)) th
             ++ (if null el then [] else [pad ++ "else"] ++ concatMap (renderWatInstr allFuncs (ind + 2)) el)
             ++ [pad ++ "end"]
+       WBlock bt body  ->
+         let res = case bt of BVoid -> ""; BVal t -> " (result " ++ watValType t ++ ")"
+         in [pad ++ "block" ++ res] ++ concatMap (renderWatInstr allFuncs (ind + 2)) body ++ [pad ++ "end"]
+       WLoop bt body   ->
+         let res = case bt of BVoid -> ""; BVal t -> " (result " ++ watValType t ++ ")"
+         in [pad ++ "loop" ++ res] ++ concatMap (renderWatInstr allFuncs (ind + 2)) body ++ [pad ++ "end"]
+       WBr d           -> [pad ++ "br " ++ show d]
+       WBrIf d         -> [pad ++ "br_if " ++ show d]
+       WI32LtU         -> [pad ++ "i32.lt_u"]
        WReturn         -> [pad ++ "return"]
        WCall idx       -> [pad ++ "call " ++ fnName idx]
        WSelect         -> [pad ++ "select"]
@@ -1076,9 +1397,41 @@ renderTsDecl :: KernelSpec -> String
 renderTsDecl spec =
   let name = ksName spec
       enumBlocks = concatMap renderTsEnum (ksEnums spec)
+      hasMems  = not (null (ksMems spec))
+      hasRoms  = not (null (ksRoms spec))
       inProps  = [ "  " ++ kfName f ++ ": " ++ tsType (kfType f) ++ ";" | f <- ksInputs spec ]
       outProps = [ "  " ++ koName o ++ ": " ++ tsType (koType o) ++ ";" | o <- ksOutputs spec ]
       stProps  = [ "  " ++ krName r ++ ": " ++ tsType (krType r) ++ ";" | r <- ksRegs spec ]
+                 ++ [ "  " ++ kmName m ++ ": " ++ tsType (kmType m) ++ "[];" | m <- ksMems spec ]
+      memAccessorDecl =
+        if not hasMems then []
+        else [ "export interface " ++ name ++ "MemAccessor<T> {"
+             , "  readonly length: number;"
+             , "  get(index: number): T;"
+             , "  set(index: number, value: T): void;"
+             , "  toArray(): T[];"
+             , "}"
+             , ""
+             ]
+      romAccessorDecl =
+        if not hasRoms then []
+        else [ "export interface " ++ name ++ "RomAccessor<T> {"
+             , "  readonly length: number;"
+             , "  get(index: number): T;"
+             , "  toArray(): T[];"
+             , "}"
+             , ""
+             ]
+      memsInstProps =
+        if not hasMems then []
+        else [ "  readonly mems: {" ]
+             ++ [ "    readonly " ++ kmName m ++ ": " ++ name ++ "MemAccessor<" ++ tsType (kmType m) ++ ">;" | m <- ksMems spec ]
+             ++ [ "  };" ]
+      romsInstProps =
+        if not hasRoms then []
+        else [ "  readonly roms: {" ]
+             ++ [ "    readonly " ++ kroName r ++ ": " ++ name ++ "RomAccessor<" ++ tsType (kroType r) ++ ">;" | r <- ksRoms spec ]
+             ++ [ "  };" ]
   in unlines $
        [ "// Generated by AFSM.Codegen.Wasm — DO NOT EDIT"
        , ""
@@ -1098,14 +1451,20 @@ renderTsDecl spec =
        ++ stProps
        ++ [ "}"
           , ""
-          , "export interface " ++ name ++ "Instance {"
+          ]
+       ++ memAccessorDecl
+       ++ romAccessorDecl
+       ++ [ "export interface " ++ name ++ "Instance {"
           , "  init(): void;"
           , "  step(input: " ++ name ++ "Input): " ++ name ++ "Output;"
           , "  getState(): " ++ name ++ "State;"
           , "  snapshot(): Uint8Array;"
           , "  restore(bytes: Uint8Array): void;"
           , "  readonly stateBytes: number;"
-          , "}"
+          ]
+       ++ memsInstProps
+       ++ romsInstProps
+       ++ [ "}"
           , ""
           , "export declare function create" ++ name ++ "(wasmBytes: BufferSource): Promise<" ++ name ++ "Instance>;"
           ]
@@ -1123,11 +1482,36 @@ renderTsEnum (eName, ctors) =
 
 renderJsWrapper :: KernelSpec -> WasmLayout -> String
 renderJsWrapper spec layout =
-  let name = ksName spec
+  let name       = ksName spec
       enumConsts = concatMap renderJsEnum (ksEnums spec)
+      hasMems    = not (null (wlMems layout))
+      hasRoms    = not (null (wlRoms layout))
+      needsF64Helper =
+        any (\m -> case kmDefault m of VF64 _ -> True; _ -> False) (ksMems spec)
+        || any (\r -> case kroDefault r of VF64 _ -> True; _ -> False) (ksRoms spec)
+      f64HelperLines =
+        if not needsF64Helper then []
+        else [ "  const _f64Buf = new ArrayBuffer(8);"
+             , "  const _f64Dv = new DataView(_f64Buf);"
+             , "  const _bitsToF64 = (bits) => { _f64Dv.setBigUint64(0, bits, true); return _f64Dv.getFloat64(0, true); };"
+             ]
+      memsBlock =
+        if not hasMems then []
+        else [ "  const mems = Object.freeze({" ]
+             ++ concat [ renderJsMemAccessor a (kmDefault m) | (m, a) <- zip (ksMems spec) (wlMems layout) ]
+             ++ [ "  });" ]
+      romsBlock =
+        if not hasRoms then []
+        else [ "  const roms = Object.freeze({" ]
+             ++ concat [ renderJsRomAccessor a (kroDefault r) | (r, a) <- zip (ksRoms spec) (wlRoms layout) ]
+             ++ [ "  });" ]
       writeIns   = [ "      " ++ jsWrite "inPtr" f "input" | f <- wlInFields layout ]
       readOuts   = [ "        " ++ wfName f ++ ": " ++ jsRead "outPtr" f ++ "," | f <- wlOutFields layout ]
       readSts    = [ "        " ++ wfName f ++ ": " ++ jsRead "statePtr" f ++ "," | f <- wlStateFields layout ]
+                   ++ [ "        " ++ waName a ++ ": mems." ++ waName a ++ ".toArray()," | a <- wlMems layout ]
+      extraExports =
+        [ "    mems," | hasMems ]
+        ++ [ "    roms," | hasRoms ]
   in unlines $
        [ "// Generated by AFSM.Codegen.Wasm — DO NOT EDIT"
        , ""
@@ -1143,10 +1527,16 @@ renderJsWrapper spec layout =
           , "  const outPtr = exp.out_ptr();"
           , "  const view = new DataView(memory.buffer);"
           , "  exp.init();"
-          , ""
+          ]
+       ++ f64HelperLines
+       ++ memsBlock
+       ++ romsBlock
+       ++ [ ""
           , "  return {"
           , "    stateBytes,"
-          , "    init() {"
+          ]
+       ++ extraExports
+       ++ [ "    init() {"
           , "      exp.init();"
           , "    },"
           , "    step(input) {"
@@ -1177,33 +1567,88 @@ renderJsWrapper spec layout =
           , "}"
           ]
 
+renderJsMemAccessor :: WasmArrayLayout -> KVal -> [String]
+renderJsMemAccessor a dflt =
+  let len  = show (waLength a)
+      addr = show (waOffset a) ++ " + index * " ++ show (waElemSize a)
+      arrAddr = show (waOffset a) ++ " + i * " ++ show (waElemSize a)
+  in [ "    " ++ waName a ++ ": Object.freeze({"
+     , "      length: " ++ len ++ ","
+     , "      get(index) {"
+     , "        if (!Number.isInteger(index) || index < 0 || index >= " ++ len ++ ") return " ++ jsDefaultVal dflt ++ ";"
+     , "        return " ++ jsReadAt (waType a) addr ++ ";"
+     , "      },"
+     , "      set(index, value) {"
+     , "        if (!Number.isInteger(index) || index < 0 || index >= " ++ len ++ ") return;"
+     , "        " ++ jsWriteAt (waType a) addr "value"
+     , "      },"
+     , "      toArray() {"
+     , "        const arr = new Array(" ++ len ++ ");"
+     , "        for (let i = 0; i < " ++ len ++ "; i++) arr[i] = " ++ jsReadAt (waType a) arrAddr ++ ";"
+     , "        return arr;"
+     , "      },"
+     , "    }),"
+     ]
+
+renderJsRomAccessor :: WasmArrayLayout -> KVal -> [String]
+renderJsRomAccessor a dflt =
+  let len  = show (waLength a)
+      addr = show (waOffset a) ++ " + index * " ++ show (waElemSize a)
+      arrAddr = show (waOffset a) ++ " + i * " ++ show (waElemSize a)
+  in [ "    " ++ waName a ++ ": Object.freeze({"
+     , "      length: " ++ len ++ ","
+     , "      get(index) {"
+     , "        if (!Number.isInteger(index) || index < 0 || index >= " ++ len ++ ") return " ++ jsDefaultVal dflt ++ ";"
+     , "        return " ++ jsReadAt (waType a) addr ++ ";"
+     , "      },"
+     , "      toArray() {"
+     , "        const arr = new Array(" ++ len ++ ");"
+     , "        for (let i = 0; i < " ++ len ++ "; i++) arr[i] = " ++ jsReadAt (waType a) arrAddr ++ ";"
+     , "        return arr;"
+     , "      },"
+     , "    }),"
+     ]
+
+jsDefaultVal :: KVal -> String
+jsDefaultVal (VBool True)     = "true"
+jsDefaultVal (VBool False)    = "false"
+jsDefaultVal (VI32 n)         = show n
+jsDefaultVal (VEnum _ tag)    = show tag
+jsDefaultVal (VI64 n)         = show n ++ "n"
+jsDefaultVal (VFixed64 _ raw) = show raw ++ "n"
+jsDefaultVal (VF64 d)         =
+  let h = showHex (castDoubleToWord64 d) ""
+      pad = replicate (max 0 (16 - length h)) '0' ++ h
+  in "_bitsToF64(0x" ++ pad ++ "n)"
+
 renderJsEnum :: (String, [String]) -> String
 renderJsEnum (eName, ctors) =
   let entries = [ "  " ++ c ++ ": " ++ show idx ++ "," | (idx, c) <- zip [(0 :: Int) ..] ctors ]
   in unlines $ ["export const " ++ eName ++ " = Object.freeze({"] ++ entries ++ ["});"]
 
+jsWriteAt :: KType -> String -> String -> String
+jsWriteAt KBool off val        = "view.setInt32(" ++ off ++ ", " ++ val ++ " ? 1 : 0, true);"
+jsWriteAt KI32 off val         = "view.setInt32(" ++ off ++ ", " ++ val ++ " | 0, true);"
+jsWriteAt (KEnum _ _) off val  = "view.setInt32(" ++ off ++ ", " ++ val ++ " | 0, true);"
+jsWriteAt KI64 off val         = "view.setBigInt64(" ++ off ++ ", BigInt(" ++ val ++ "), true);"
+jsWriteAt (KFixed64 _) off val = "view.setBigInt64(" ++ off ++ ", BigInt(" ++ val ++ "), true);"
+jsWriteAt KF64 off val         = "view.setFloat64(" ++ off ++ ", " ++ val ++ ", true);"
+
+jsReadAt :: KType -> String -> String
+jsReadAt KBool off        = "(view.getInt32(" ++ off ++ ", true) !== 0)"
+jsReadAt KI32 off         = "view.getInt32(" ++ off ++ ", true)"
+jsReadAt (KEnum _ _) off  = "view.getInt32(" ++ off ++ ", true)"
+jsReadAt KI64 off         = "view.getBigInt64(" ++ off ++ ", true)"
+jsReadAt (KFixed64 _) off = "view.getBigInt64(" ++ off ++ ", true)"
+jsReadAt KF64 off         = "view.getFloat64(" ++ off ++ ", true)"
+
 jsWrite :: String -> WasmFieldLayout -> String -> String
 jsWrite basePtr f obj =
-  let off = basePtr ++ " + " ++ show (wfOffset f)
-      val = obj ++ "." ++ wfName f
-  in case wfType f of
-       KBool        -> "view.setInt32(" ++ off ++ ", " ++ val ++ " ? 1 : 0, true);"
-       KI32         -> "view.setInt32(" ++ off ++ ", " ++ val ++ " | 0, true);"
-       KEnum _ _    -> "view.setInt32(" ++ off ++ ", " ++ val ++ " | 0, true);"
-       KI64         -> "view.setBigInt64(" ++ off ++ ", BigInt(" ++ val ++ "), true);"
-       KFixed64 _   -> "view.setBigInt64(" ++ off ++ ", BigInt(" ++ val ++ "), true);"
-       KF64         -> "view.setFloat64(" ++ off ++ ", " ++ val ++ ", true);"
+  jsWriteAt (wfType f) (basePtr ++ " + " ++ show (wfOffset f)) (obj ++ "." ++ wfName f)
 
 jsRead :: String -> WasmFieldLayout -> String
 jsRead basePtr f =
-  let off = basePtr ++ " + " ++ show (wfOffset f)
-  in case wfType f of
-       KBool        -> "(view.getInt32(" ++ off ++ ", true) !== 0)"
-       KI32         -> "view.getInt32(" ++ off ++ ", true)"
-       KEnum _ _    -> "view.getInt32(" ++ off ++ ", true)"
-       KI64         -> "view.getBigInt64(" ++ off ++ ", true)"
-       KFixed64 _   -> "view.getBigInt64(" ++ off ++ ", true)"
-       KF64         -> "view.getFloat64(" ++ off ++ ", true)"
+  jsReadAt (wfType f) (basePtr ++ " + " ++ show (wfOffset f))
 
 concatWith :: String -> [String] -> String
 concatWith _ []       = ""
