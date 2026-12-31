@@ -8,6 +8,10 @@ module V5Spec
   , tortureKernel
   , orderPricerKernel
   , riskBreakerKernel
+  , arrayEdgeCasesKernel
+  , ringBufferAvgKernel
+  , microStepSortKernel
+  , largeMemKernel
   ) where
 
 import Control.Exception (finally)
@@ -15,12 +19,13 @@ import Control.Monad (forM_, unless, when)
 import Data.Aeson (FromJSON, ToJSON)
 import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Lazy as BL
-import Data.Functor.Identity (Identity)
+import Data.Functor.Identity (Identity, runIdentity)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int32, Int64)
 import Data.List (isInfixOf, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Vector as V
 import Data.Word (Word64)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import GHC.Generics (Generic)
@@ -424,9 +429,8 @@ prop_rollbackEquivalence rawTrips =
 -- | Comprehensive torture kernel exercising EVERY KType, KUnOp, KBinOp, EIf,
 -- EClamp, out-of-order wires, and cross-coupled two-phase synchronous registers.
 tortureKernel :: KernelSpec
-tortureKernel = KernelSpec
-  { ksName  = "TortureKernel"
-  , ksEnums = [("Mode", ["Idle", "Active", "Fault"])]
+tortureKernel = (emptyKernel "TortureKernel")
+  { ksEnums = [("Mode", ["Idle", "Active", "Fault"])]
   , ksInputs =
       [ KField "in_b"   KBool
       , KField "in_i32" KI32
@@ -507,10 +511,8 @@ tortureKernel = KernelSpec
 
 -- | Two-stage composed trading risk kernel (OrderPricer >>> RiskBreaker).
 orderPricerKernel :: KernelSpec
-orderPricerKernel = KernelSpec
-  { ksName  = "OrderPricer"
-  , ksEnums = []
-  , ksInputs =
+orderPricerKernel = (emptyKernel "OrderPricer")
+  { ksInputs =
       [ KField "price" (KFixed64 10000)
       , KField "qty"   (KFixed64 10000)
       ]
@@ -525,9 +527,8 @@ orderPricerKernel = KernelSpec
   }
 
 riskBreakerKernel :: KernelSpec
-riskBreakerKernel = KernelSpec
-  { ksName  = "RiskBreaker"
-  , ksEnums = [("BreakerStatus", ["Normal", "Tripped"])]
+riskBreakerKernel = (emptyKernel "RiskBreaker")
+  { ksEnums = [("BreakerStatus", ["Normal", "Tripped"])]
   , ksInputs =
       [ KField "notional" (KFixed64 10000)
       , KField "limit"    (KFixed64 10000)
@@ -552,41 +553,313 @@ riskBreakerKernel = KernelSpec
       ]
   }
 
+-- | Comprehensive Kernel IR v2 torture fixture covering all 6 element types
+-- (bool, i32, i64, fixed64, f64 with NaN/-0/Inf, enum), fill & list inits,
+-- ROM lookups, OOB reads/writes, same-index write conflicts (last wins),
+-- disabled writes, in-place and buffered forall loops, empty ranges, and
+-- nested folds reading mems/roms with dynamic indices.
+arrayEdgeCasesKernel :: KernelSpec
+arrayEdgeCasesKernel = (emptyKernel "ArrayEdgeCases")
+  { ksEnums = [("Cell", ["Empty", "Black", "White"])]
+  , ksInputs =
+      [ KField "idx1"  KI32
+      , KField "idx2"  KI32
+      , KField "val32" KI32
+      , KField "val64" KI64
+      , KField "valFx" (KFixed64 10000)
+      , KField "valF"  KF64
+      , KField "valB"  KBool
+      , KField "valE"  cellTy
+      , KField "en1"   KBool
+      , KField "en2"   KBool
+      , KField "shift" KBool
+      ]
+  , ksRegs =
+      [ KRegDecl "tick" KI32 (VI32 0) (kReg "tick" .+ litI32 1) ]
+  , ksMems =
+      [ KMemDecl "m_i32"  KI32 6 (KMemList [VI32 10, VI32 (-20), VI32 30, VI32 40, VI32 (-50), VI32 60]) (VI32 (-999))
+      , KMemDecl "m_i64"  KI64 4 (KMemFill (VI64 1000000000000)) (VI64 minBound)
+      , KMemDecl "m_fx"   (KFixed64 10000) 4 (KMemFill (VFixed64 10000 0)) (VFixed64 10000 (-10000))
+      , KMemDecl "m_f64"  KF64 4 (KMemList [VF64 1.5, VF64 (-0.0), VF64 (0.0 / 0.0), VF64 (1.0 / 0.0)]) (VF64 (-0.0))
+      , KMemDecl "m_bool" KBool 4 (KMemFill (VBool True)) (VBool False)
+      , KMemDecl "m_enum" cellTy 4 (KMemList [VEnum "Cell" 0, VEnum "Cell" 1, VEnum "Cell" 2, VEnum "Cell" 1]) (VEnum "Cell" 2)
+      , KMemDecl "m_dst"  KI32 6 (KMemFill (VI32 0)) (VI32 77)
+      ]
+  , ksRoms =
+      [ KRomDecl "r_i32"  KI32 [VI32 3, VI32 1, VI32 4, VI32 1, VI32 5] (VI32 (-7))
+      , KRomDecl "r_f64"  KF64 [VF64 (-0.0), VF64 2.5, VF64 (0.0 / 0.0)] (VF64 (1.0 / 0.0))
+      , KRomDecl "r_enum" cellTy [VEnum "Cell" 2, VEnum "Cell" 0, VEnum "Cell" 1] (VEnum "Cell" 0)
+      ]
+  , ksWires =
+      [ KWireDecl "w_sum_i32" KI32
+          (kFold "i" 0 6 "s" KI32 (litI32 0) (kLocal "s" .+| kMem "m_i32" (kLocal "i")))
+      , KWireDecl "w_nested" KI32
+          (kFold "i" (-1) 3 "outer" KI32 (litI32 0)
+            (kFold "j" 0 4 "inner" KI32 (kLocal "outer")
+              (kLocal "inner" .+| (kMem "m_i32" (kLocal "i" .+ kLocal "j") .*| kRom "r_i32" (kLocal "j")))))
+      , KWireDecl "w_empty_fold" KI32
+          (kFold "k" 5 5 "a" KI32 (litI32 42) (kLocal "a" .+ kLocal "k"))
+      ]
+  , ksWrites =
+      [ -- 0. WriteLoopInPlace: reads m_i32 & r_i32, writes m_dst (neither written yet)
+        kForallWrite "i" 0 6 "m_dst" (kLocal "i")
+          (kMem "m_i32" (kLocal "i") .+| kRom "r_i32" (kLocal "i")) (kIn "en1")
+      , -- 1 & 2. Scalar writes to m_i32: same-index conflict (later wins when en2)
+        kWrite "m_i32" (kIn "idx1") (kIn "val32") (kIn "en1")
+      , kWrite "m_i32" (kIn "idx2") (kIn "val32" .+| litI32 100) (kIn "en2")
+      , -- 3. WriteLoopBuffered (self-reading shift right by 1; index 0 gets OOB default -999)
+        kForallWrite "i" 0 6 "m_i32" (kLocal "i")
+          (kMem "m_i32" (kLocal "i" .- litI32 1)) (kIn "shift")
+      , -- 4. WriteLoopBuffered (cross-mem hazard: reads m_i32 written above, writes m_dst; OOB at -1 and 6 dropped)
+        kForallWrite "i" (-1) 7 "m_dst" (kLocal "i")
+          (kMem "m_i32" (kLocal "i") .+ litI32 1) (kIn "en2" .&& kNot (kIn "shift"))
+      , -- 5. Empty-range forall (no-op)
+        kForallWrite "z" 3 3 "m_i32" (kLocal "z") (litI32 12345) (litBool True)
+      , -- 6..10. Writes to i64, fixed64, f64, bool, enum mems
+        kWrite "m_i64"  (kIn "idx1") (kIn "val64") (kIn "en1")
+      , kWrite "m_fx"   (kIn "idx1") (kFixedMul 10000 (kIn "valFx") (kMem "m_fx" (kIn "idx2") .+| litFixed 10000 10000)) (kIn "en1")
+      , kWrite "m_f64"  (kIn "idx1") (kIn "valF")  (kIn "en1")
+      , kWrite "m_bool" (kIn "idx1") (kIn "valB")  (kIn "en1")
+      , kWrite "m_enum" (kIn "idx1") (kIn "valE")  (kIn "en1")
+      ]
+  , ksOutputs =
+      [ KOutDecl "o_rd_i32_1" KI32 (kMem "m_i32" (kIn "idx1"))
+      , KOutDecl "o_rd_i32_2" KI32 (kMem "m_i32" (kIn "idx2"))
+      , KOutDecl "o_rd_dst"   KI32 (kMem "m_dst" (kIn "idx1"))
+      , KOutDecl "o_rd_i64"   KI64 (kMem "m_i64" (kIn "idx1"))
+      , KOutDecl "o_rd_fx"    (KFixed64 10000) (kMem "m_fx" (kIn "idx1"))
+      , KOutDecl "o_rd_f64"   KF64 (kMem "m_f64" (kIn "idx1"))
+      , KOutDecl "o_rd_bool"  KBool (kMem "m_bool" (kIn "idx1"))
+      , KOutDecl "o_rd_enum"  cellTy (kMem "m_enum" (kIn "idx1"))
+      , KOutDecl "o_rom_i32"  KI32 (kRom "r_i32" (kIn "idx1"))
+      , KOutDecl "o_rom_f64"  KF64 (kRom "r_f64" (kIn "idx1"))
+      , KOutDecl "o_rom_enum" cellTy (kRom "r_enum" (kIn "idx1"))
+      , KOutDecl "o_sum_i32"  KI32 (kWire "w_sum_i32")
+      , KOutDecl "o_nested"   KI32 (kWire "w_nested")
+      , KOutDecl "o_empty"    KI32 (kWire "w_empty_fold")
+      , KOutDecl "o_cond_fold" KI64
+          (kIf (kIn "en1")
+            (kFold "i" 0 4 "acc" KI64 (litI64 0) (kLocal "acc" .+| kMem "m_i64" (kLocal "i")))
+            (litI64 (-1)))
+      ]
+  }
+  where
+    cellTy = KEnum "Cell" ["Empty", "Black", "White"]
+
+-- | Realistic streaming ring-buffer moving average + ROM-weighted FIR filter.
+ringBufferAvgKernel :: KernelSpec
+ringBufferAvgKernel = (emptyKernel "RingBufferAvg")
+  { ksInputs =
+      [ KField "sample" fxTy
+      , KField "push"   KBool
+      ]
+  , ksRegs =
+      [ KRegDecl "head"  KI32 (VI32 0) (kIf (kIn "push") ((kReg "head" .+ litI32 1) .%? litI32 16) (kReg "head"))
+      , KRegDecl "count" KI32 (VI32 0) (kIf (kIn "push") (kMin (kReg "count" .+ litI32 1) (litI32 16)) (kReg "count"))
+      ]
+  , ksMems =
+      [ KMemDecl "samples" fxTy 16 (KMemFill (VFixed64 10000 0)) (VFixed64 10000 0) ]
+  , ksRoms =
+      [ KRomDecl "inv_count" fxTy
+          [ VFixed64 10000 (if k == 0 then 0 else 10000 `div` k) | k <- [0 :: Int64 .. 16] ]
+          (VFixed64 10000 0)
+      , KRomDecl "weights" fxTy
+          [ VFixed64 10000 (fromIntegral ((16 - i) * 735)) | i <- [0 :: Int .. 15] ]
+          (VFixed64 10000 0)
+      ]
+  , ksWires =
+      [ KWireDecl "sum" fxTy
+          (kFold "i" 0 16 "acc" fxTy (litFixed 10000 0)
+            (kLocal "acc" .+| kMem "samples" (kLocal "i")))
+      , KWireDecl "weighted" fxTy
+          (kFold "i" 0 16 "acc" fxTy (litFixed 10000 0)
+            (kLocal "acc" .+| kFixedMul 10000
+              (kMem "samples" ((kReg "head" .+ kLocal "i") .%? litI32 16))
+              (kRom "weights" (kLocal "i"))))
+      ]
+  , ksWrites =
+      [ kWrite "samples" (kReg "head") (kIn "sample") (kIn "push") ]
+  , ksOutputs =
+      [ KOutDecl "sum"      fxTy (kWire "sum")
+      , KOutDecl "avg"      fxTy (kFixedMul 10000 (kWire "sum") (kRom "inv_count" (kReg "count")))
+      , KOutDecl "weighted" fxTy (kWire "weighted")
+      , KOutDecl "filled"   KI32 (kReg "count")
+      ]
+  }
+  where
+    fxTy = KFixed64 10000
+
+-- | Realistic multi-tick micro-step insertion sort over a 12-element memory
+-- with a @busy@ output (illustrating tick-bounded micro-stepping over state arrays).
+microStepSortKernel :: KernelSpec
+microStepSortKernel = (emptyKernel "MicroStepSort")
+  { ksEnums = [("SortPhase", ["Idle", "Sorting"])]
+  , ksInputs =
+      [ KField "load_en"  KBool
+      , KField "load_idx" KI32
+      , KField "load_val" KI32
+      , KField "start"    KBool
+      ]
+  , ksRegs =
+      [ KRegDecl "phase" phaseTy (VEnum "SortPhase" 0)
+          (kIf (kWire "is_sorting")
+            (kIf (kWire "done_now") (litEnum "SortPhase" 0) (litEnum "SortPhase" 1))
+            (kIf (kIn "start") (litEnum "SortPhase" 1) (litEnum "SortPhase" 0)))
+      , KRegDecl "outer" KI32 (VI32 1)
+          (kIf (kWire "is_sorting")
+            (kIf (kWire "advance_outer") (kWire "next_outer") (kReg "outer"))
+            (kIf (kIn "start") (litI32 1) (kReg "outer")))
+      , KRegDecl "inner" KI32 (VI32 1)
+          (kIf (kWire "is_sorting")
+            (kIf (kWire "do_swap") (kReg "inner" .- litI32 1) (kWire "next_outer"))
+            (kIf (kIn "start") (litI32 1) (kReg "inner")))
+      ]
+  , ksMems =
+      [ KMemDecl "arr" KI32 12 (KMemFill (VI32 0)) (VI32 0) ]
+  , ksWires =
+      [ KWireDecl "is_sorting"    KBool (kReg "phase" .== litEnum "SortPhase" 1)
+      , KWireDecl "prev_val"      KI32  (kMem "arr" (kReg "inner" .- litI32 1))
+      , KWireDecl "curr_val"      KI32  (kMem "arr" (kReg "inner"))
+      , KWireDecl "do_swap"       KBool (kWire "is_sorting" .&& (kReg "inner" .> litI32 0) .&& (kWire "prev_val" .> kWire "curr_val"))
+      , KWireDecl "advance_outer" KBool (kWire "is_sorting" .&& kNot (kWire "do_swap"))
+      , KWireDecl "next_outer"    KI32  (kReg "outer" .+ litI32 1)
+      , KWireDecl "done_now"      KBool (kWire "advance_outer" .&& (kWire "next_outer" .>= litI32 12))
+      ]
+  , ksWrites =
+      [ kWrite "arr" (kIn "load_idx") (kIn "load_val") (kIn "load_en" .&& kNot (kWire "is_sorting"))
+      , kWrite "arr" (kReg "inner" .- litI32 1) (kWire "curr_val") (kWire "do_swap")
+      , kWrite "arr" (kReg "inner")            (kWire "prev_val") (kWire "do_swap")
+      ]
+  , ksOutputs =
+      [ KOutDecl "busy"      KBool (kWire "is_sorting")
+      , KOutDecl "is_sorted" KBool
+          (kFold "k" 0 11 "ok" KBool (litBool True)
+            (kLocal "ok" .&& (kMem "arr" (kLocal "k") .<= kMem "arr" (kLocal "k" .+ litI32 1))))
+      , KOutDecl "checksum"  KI32
+          (kFold "k" 0 12 "s" KI32 (litI32 0) (kLocal "s" .+ kMem "arr" (kLocal "k")))
+      ]
+  }
+  where
+    phaseTy = KEnum "SortPhase" ["Idle", "Sorting"]
+
+-- | Large-state (> 64 KiB) Gomoku 15x15 board + 4096-node MCTS tree fixture
+-- verifying raised state-cap validation, compact Wasm loop emission, and
+-- memcpy/memset-free freestanding ESP32 compilation.
+largeMemKernel :: KernelSpec
+largeMemKernel = (emptyKernel "GomokuBoardStep")
+  { ksEnums = [("Stone", ["Empty", "Black", "White"])]
+  , ksInputs =
+      [ KField "pos"       KI32
+      , KField "stone"     stoneTy
+      , KField "node_idx"  KI32
+      , KField "reward"    KI64
+      , KField "place"     KBool
+      , KField "clear_row" KBool
+      ]
+  , ksRegs =
+      [ KRegDecl "move_count" KI32 (VI32 0)
+          (kIf (kIn "place") (kReg "move_count" .+ litI32 1) (kReg "move_count"))
+      ]
+  , ksMems =
+      [ KMemDecl "board"       stoneTy 225  (KMemFill (VEnum "Stone" 0)) (VEnum "Stone" 0)
+      , KMemDecl "tree_score"  KI64    4096 (KMemFill (VI64 0))          (VI64 0)
+      , KMemDecl "tree_visits" KI32    4096 (KMemFill (VI32 0))          (VI32 0)
+      , KMemDecl "tree_parent" KI32    4096 (KMemFill (VI32 (-1)))       (VI32 (-1))
+      ]
+  , ksWires =
+      [ KWireDecl "black_count" KI32
+          (kFold "i" 0 225 "cnt" KI32 (litI32 0)
+            (kLocal "cnt" .+ kIf (kMem "board" (kLocal "i") .== litEnum "Stone" 1) (litI32 1) (litI32 0)))
+      , KWireDecl "cur_visits" KI32 (kMem "tree_visits" (kIn "node_idx"))
+      , KWireDecl "cur_score"  KI64 (kMem "tree_score"  (kIn "node_idx"))
+      ]
+  , ksWrites =
+      [ kWrite "board" (kIn "pos") (kIn "stone") (kIn "place")
+      , kForallWrite "c" 0 15 "board" (kLocal "c") (litEnum "Stone" 0) (kIn "clear_row")
+      , kWrite "tree_visits" (kIn "node_idx") (kWire "cur_visits" .+| litI32 1) (kIn "place")
+      , kWrite "tree_score"  (kIn "node_idx") (kWire "cur_score"  .+| kIn "reward") (kIn "place")
+      , kWrite "tree_parent" (kIn "node_idx") (kReg "move_count") (kIn "place")
+      ]
+  , ksOutputs =
+      [ KOutDecl "black_count" KI32    (kWire "black_count")
+      , KOutDecl "node_visits" KI32    (kWire "cur_visits")
+      , KOutDecl "node_score"  KI64    (kWire "cur_score")
+      , KOutDecl "cell_at_pos" stoneTy (kMem "board" (kIn "pos"))
+      ]
+  }
+  where
+    stoneTy = KEnum "Stone" ["Empty", "Black", "White"]
+
+-- | Two small v2 kernels sharing colliding internal mem/rom names (@buf@, @lut@)
+-- to verify collision-free renaming in 'composeKernels'.
+v2Stage1Kernel :: KernelSpec
+v2Stage1Kernel = (emptyKernel "V2Stage1")
+  { ksInputs = [KField "x" KI32, KField "idx" KI32]
+  , ksMems   = [KMemDecl "buf" KI32 4 (KMemFill (VI32 1)) (VI32 0)]
+  , ksRoms   = [KRomDecl "lut" KI32 [VI32 2, VI32 3, VI32 5, VI32 7] (VI32 1)]
+  , ksWrites = [kWrite "buf" (kIn "idx") (kIn "x") (litBool True)]
+  , ksOutputs =
+      [ KOutDecl "sum" KI32
+          (kFold "i" 0 4 "s" KI32 (litI32 0)
+            (kLocal "s" .+| (kMem "buf" (kLocal "i") .*| kRom "lut" (kLocal "i"))))
+      ]
+  }
+
+v2Stage2Kernel :: KernelSpec
+v2Stage2Kernel = (emptyKernel "V2Stage2")
+  { ksInputs = [KField "v" KI32, KField "pos" KI32]
+  , ksMems   = [KMemDecl "buf" KI32 4 (KMemList [VI32 10, VI32 20, VI32 30, VI32 40]) (VI32 (-1))]
+  , ksRoms   = [KRomDecl "lut" KI32 [VI32 100, VI32 200] (VI32 0)]
+  , ksWrites = [kForallWrite "i" 0 4 "buf" (kLocal "i") (kMem "buf" (kLocal "i") .+| kIn "v") (kIn "pos" .== litI32 0)]
+  , ksOutputs =
+      [ KOutDecl "out" KI32 (kMem "buf" (kIn "pos") .+| kRom "lut" (kIn "pos" .%? litI32 2)) ]
+  }
+
 kernelUnitTests :: Test
 kernelUnitTests = TestLabel "AFSM.Kernel" $ TestList
   [ TestCase $ do
       -- Rejects type mismatch
-      let badType = KernelSpec "BadType" [] [KField "a" KI32, KField "b" KI64] [] []
-                      [KOutDecl "o" KI32 (kIn "a" .+ kIn "b")]
+      let badType = (emptyKernel "BadType")
+            { ksInputs  = [KField "a" KI32, KField "b" KI64]
+            , ksOutputs = [KOutDecl "o" KI32 (kIn "a" .+ kIn "b")]
+            }
       case validateKernel badType of
         Right _   -> assertFailure "Expected type mismatch rejection"
         Left errs -> assertBool "mentions mismatch" (any ("mismatch" `isInfixOf`) errs)
 
   , TestCase $ do
       -- Rejects combinational wire cycle
-      let cyclic = KernelSpec "Cyclic" [] [] []
-                     [ KWireDecl "w1" KI32 (kWire "w2" .+ litI32 1)
-                     , KWireDecl "w2" KI32 (kWire "w1" .+ litI32 1)
-                     ]
-                     [KOutDecl "o" KI32 (kWire "w1")]
+      let cyclic = (emptyKernel "Cyclic")
+            { ksWires =
+                [ KWireDecl "w1" KI32 (kWire "w2" .+ litI32 1)
+                , KWireDecl "w2" KI32 (kWire "w1" .+ litI32 1)
+                ]
+            , ksOutputs = [KOutDecl "o" KI32 (kWire "w1")]
+            }
       case validateKernel cyclic of
         Right _   -> assertFailure "Expected combinational wire cycle rejection"
         Left errs -> assertBool "mentions cycle" (any ("cycle" `isInfixOf`) errs)
 
   , TestCase $ do
       -- Rejects invalid fixed-point scale
-      let badScale = KernelSpec "BadScale" [] [KField "x" (KFixed64 0)] [] [] [KOutDecl "o" (KFixed64 0) (kIn "x")]
+      let badScale = (emptyKernel "BadScale")
+            { ksInputs  = [KField "x" (KFixed64 0)]
+            , ksOutputs = [KOutDecl "o" (KFixed64 0) (kIn "x")]
+            }
       case validateKernel badScale of
         Right _   -> assertFailure "Expected invalid KFixed64 scale rejection"
         Left errs -> assertBool "mentions scale" (any ("scale" `isInfixOf`) errs)
 
   , TestCase $ do
       -- Topological wire sort accepts reverse-declared acyclic wires
-      let outOfOrder = KernelSpec "Topo" [] [KField "x" KI32] []
-                         [ KWireDecl "w_outer" KI32 (kWire "w_inner" .* litI32 2)
-                         , KWireDecl "w_inner" KI32 (kIn "x" .+ litI32 1)
-                         ]
-                         [KOutDecl "y" KI32 (kWire "w_outer")]
+      let outOfOrder = (emptyKernel "Topo")
+            { ksInputs = [KField "x" KI32]
+            , ksWires =
+                [ KWireDecl "w_outer" KI32 (kWire "w_inner" .* litI32 2)
+                , KWireDecl "w_inner" KI32 (kIn "x" .+ litI32 1)
+                ]
+            , ksOutputs = [KOutDecl "y" KI32 (kWire "w_outer")]
+            }
       spec <- expectRight "validateKernel topo" (validateKernel outOfOrder)
       assertEqual "wires sorted topologically" ["w_inner", "w_outer"] (map kwName (ksWires spec))
       (_, outs) <- expectRight "evalKernelStream topo"
@@ -614,6 +887,136 @@ kernelUnitTests = TestLabel "AFSM.Kernel" $ TestList
         Verified states _ -> assertBool "BFS explored multiple states" (states >= 3)
         Violated ce       -> assertFailure ("Unexpected counterexample: " ++ show ce)
         Truncated{}       -> assertFailure "Unexpected state limit"
+
+  , TestLabel "v2 validation errors" $ TestCase $ do
+      let expectFail lbl needle k = case validateKernel k of
+            Right _   -> assertFailure (lbl ++ ": expected validation failure")
+            Left errs -> assertBool (lbl ++ ": errors " ++ show errs ++ " should mention " ++ show needle)
+                                    (any (needle `isInfixOf`) errs)
+      -- mem size < 1
+      expectFail "mem size 0" "size must be >= 1"
+        (emptyKernel "BadMemSize") { ksMems = [KMemDecl "m" KI32 0 (KMemFill (VI32 0)) (VI32 0)] }
+      -- init list length mismatch
+      expectFail "mem list len" "init list has 2"
+        (emptyKernel "BadMemList") { ksMems = [KMemDecl "m" KI32 3 (KMemList [VI32 1, VI32 2]) (VI32 0)] }
+      -- rom empty
+      expectFail "rom empty" "at least one value"
+        (emptyKernel "EmptyRom") { ksRoms = [KRomDecl "r" KI32 [] (VI32 0)] }
+      -- mem/rom name collision
+      expectFail "mem/rom clash" "both as a mem and as a rom"
+        (emptyKernel "ClashMR")
+          { ksMems = [KMemDecl "x" KI32 2 (KMemFill (VI32 0)) (VI32 0)]
+          , ksRoms = [KRomDecl "x" KI32 [VI32 1] (VI32 0)]
+          }
+      -- reg/mem name collision
+      expectFail "reg/mem clash" "both as a register and as a mem"
+        (emptyKernel "ClashRM")
+          { ksRegs = [KRegDecl "x" KI32 (VI32 0) (kReg "x")]
+          , ksMems = [KMemDecl "x" KI32 2 (KMemFill (VI32 0)) (VI32 0)]
+          }
+      -- write to rom
+      expectFail "write to rom" "read-only"
+        (emptyKernel "WriteRom")
+          { ksRoms   = [KRomDecl "r" KI32 [VI32 1] (VI32 0)]
+          , ksWrites = [kWrite "r" (litI32 0) (litI32 2) (litBool True)]
+          }
+      -- read mem as rom / rom as mem
+      expectFail "EMemRead on rom" "is a rom, not a mem"
+        (emptyKernel "MemOnRom")
+          { ksRoms    = [KRomDecl "r" KI32 [VI32 1] (VI32 0)]
+          , ksOutputs = [KOutDecl "o" KI32 (kMem "r" (litI32 0))]
+          }
+      expectFail "ERomRead on mem" "is a mem, not a rom"
+        (emptyKernel "RomOnMem")
+          { ksMems    = [KMemDecl "m" KI32 2 (KMemFill (VI32 0)) (VI32 0)]
+          , ksOutputs = [KOutDecl "o" KI32 (kRom "m" (litI32 0))]
+          }
+      -- non-KI32 index
+      expectFail "i64 index on mem" "must be KI32"
+        (emptyKernel "BadIdx")
+          { ksMems    = [KMemDecl "m" KI32 2 (KMemFill (VI32 0)) (VI32 0)]
+          , ksOutputs = [KOutDecl "o" KI32 (kMem "m" (litI64 0))]
+          }
+      -- reversed fold range
+      expectFail "reversed fold" "reversed"
+        (emptyKernel "RevFold")
+          { ksOutputs = [KOutDecl "o" KI32 (kFold "i" 5 2 "a" KI32 (litI32 0) (kLocal "a"))] }
+      -- reversed forall range
+      expectFail "reversed forall" "reversed"
+        (emptyKernel "RevForall")
+          { ksMems   = [KMemDecl "m" KI32 2 (KMemFill (VI32 0)) (VI32 0)]
+          , ksWrites = [kForallWrite "i" 4 1 "m" (kLocal "i") (litI32 0) (litBool True)]
+          }
+      -- unbound local / local in fold init
+      expectFail "unbound local" "Unbound local"
+        (emptyKernel "UnboundLoc")
+          { ksOutputs = [KOutDecl "o" KI32 (kLocal "i")] }
+      expectFail "local in fold init" "Unbound local"
+        (emptyKernel "InitLoc")
+          { ksOutputs = [KOutDecl "o" KI32 (kFold "i" 0 3 "a" KI32 (kLocal "i") (kLocal "a"))] }
+      -- shadowing in nested fold / acc == var / fold inside forall
+      expectFail "acc == var" "distinct names"
+        (emptyKernel "AccEqVar")
+          { ksOutputs = [KOutDecl "o" KI32 (kFold "i" 0 3 "i" KI32 (litI32 0) (kLocal "i"))] }
+      expectFail "nested fold shadows loop var" "shadows"
+        (emptyKernel "ShadowVar")
+          { ksOutputs = [KOutDecl "o" KI32
+              (kFold "i" 0 3 "a" KI32 (litI32 0)
+                (kFold "i" 0 2 "b" KI32 (kLocal "a") (kLocal "b")))] }
+      expectFail "nested fold shadows acc" "shadows"
+        (emptyKernel "ShadowAcc")
+          { ksOutputs = [KOutDecl "o" KI32
+              (kFold "i" 0 3 "a" KI32 (litI32 0)
+                (kFold "j" 0 2 "a" KI32 (kLocal "a") (kLocal "a")))] }
+      expectFail "fold inside forall shadows forall var" "shadows"
+        (emptyKernel "ShadowForall")
+          { ksMems   = [KMemDecl "m" KI32 4 (KMemFill (VI32 0)) (VI32 0)]
+          , ksWrites = [kForallWrite "i" 0 4 "m" (kLocal "i")
+                          (kFold "i" 0 2 "a" KI32 (litI32 0) (kLocal "a")) (litBool True)]
+          }
+
+  , TestLabel "v2 state size cap & raised cap" $ TestCase $ do
+      assertBool "largeMemKernel exceeds 64 KiB" (kernelStateBytes largeMemKernel > 65536)
+      case validateKernel largeMemKernel of
+        Right _   -> assertFailure "Expected default 64 KiB cap to reject largeMemKernel"
+        Left errs -> assertBool "mentions cap" (any ("exceeding the cap" `isInfixOf`) errs)
+      _ <- expectRight "validateKernelWith 1 MiB"
+             (validateKernelWith (KValidateOptions (1024 * 1024)) largeMemKernel)
+      -- Rust roDeriveSerde rejects arrays > 32 elements, accepts <= 32
+      case emitRustWithValidation (KValidateOptions (1024 * 1024)) (defaultRustOptions { roDeriveSerde = True }) largeMemKernel of
+        Right _   -> assertFailure "Expected roDeriveSerde to reject >32-element mem"
+        Left errs -> assertBool "mentions 32" (any ("32" `isInfixOf`) errs)
+      _ <- expectRight "roDeriveSerde accepts <=32-element mem"
+             (emitRust (defaultRustOptions { roDeriveSerde = True }) ringBufferAvgKernel)
+      pure ()
+
+  , TestLabel "v2 kernelToSnapCircuit JSON snapshot/restore mid-run" $ TestCase $ do
+      snapC <- expectRight "kernelToSnapCircuit v2" (kernelToSnapCircuit arrayEdgeCasesKernel)
+      let psm0 = compileNamedSnapCircuit snapC
+          inps = buildArrayEdgeCasesInputs
+          stepN m [] = (m, [])
+          stepN m (x : xs) =
+            let (m', y) = runIdentity (stepNamedSnapPSM m x)
+                (mF, ys) = stepN m' xs
+            in (mF, y : ys)
+          (psm10, _)      = stepN psm0 (take 10 inps)
+          snapBytes       = checkpointNamedJSON psm10
+          (psm20a, outsA) = stepN psm10 (take 10 (drop 10 inps))
+      psmRestored <- expectRight "restoreNamedJSON v2" (restoreNamedJSON snapBytes psm0)
+      let (psm20b, outsB) = stepN psmRestored (take 10 (drop 10 inps))
+      assertEqual "replayed outputs bit-exact"
+        (map (Map.map formatKVal) outsA)
+        (map (Map.map formatKVal) outsB)
+      assertEqual "final JSON checkpoints identical after restore+replay"
+        (checkpointNamedJSON psm20a)
+        (checkpointNamedJSON psm20b)
+
+  , TestLabel "v2 composeKernels renames mems/roms/writes cleanly" $ TestCase $ do
+      composed <- expectRight "composeKernels v2"
+                    (composeKernels "ComposedV2" v2Stage1Kernel v2Stage2Kernel [("sum", "v")])
+      assertEqual "prefixed mem names" ["s1_buf", "s2_buf"] (map kmName (ksMems composed))
+      assertEqual "prefixed rom names" ["s1_lut", "s2_lut"] (map kroName (ksRoms composed))
+      assertEqual "write count preserved" 2 (length (ksWrites composed))
   ]
 
 prop_fixedMulSatMatchesInteger :: Int64 -> Int64 -> Positive Int32 -> Property
@@ -681,27 +1084,99 @@ buildTortureInputs =
         in m : genRand (k - 1) rng6
   in toxicTicks ++ genRand 120 (mkSimRng 0xDEADBEEF05000001)
 
--- | Format the canonical expected output lines (outputs per tick + final state)
--- produced by the Haskell reference interpreter, INCLUDING mid-stream rollback
--- replay at tick 25 (ticks 25..34 executed twice from snapshot at tick 25).
-runHaskellReferenceLines :: KernelSpec -> [Map String KVal] -> Either [String] [String]
-runHaskellReferenceLines rawSpec inputs = do
-  spec <- validateKernel rawSpec
+-- | Deterministic 50-tick input stream exercising OOB reads/writes, same-index
+-- write conflicts (last wins), disabled writes, shift hazards, and toxic values
+-- across all 6 element types.
+buildArrayEdgeCasesInputs :: [Map String KVal]
+buildArrayEdgeCasesInputs =
+  let idxs   = [-1, 0, 1, 2, 3, 4, 5, 6, minBound, maxBound, 2, 2, 0, 5, -100, 100 :: Int32]
+      v32s   = [0, 1, -1, 42, -99, minBound, maxBound, 1000, -1000 :: Int32]
+      v64s   = [0, 1, -1, minBound, maxBound, 9007199254740993, -9007199254740993 :: Int64]
+      vfxs   = [0, 10000, -10000, 25000, -5000, minBound, maxBound :: Int64]
+      vf64s  = [0.0, castWord64ToDouble 0x8000000000000000, 3.25, -7.5, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0 :: Double]
+      at xs k = xs !! (k `mod` length xs)
+  in [ Map.fromList
+         [ ("idx1",  VI32 (at idxs i))
+         , ("idx2",  VI32 (if i `mod` 3 == 0 then at idxs i else at idxs (i * 2 + 1)))
+         , ("val32", VI32 (at v32s i))
+         , ("val64", VI64 (at v64s i))
+         , ("valFx", VFixed64 10000 (at vfxs i))
+         , ("valF",  VF64 (at vf64s i))
+         , ("valB",  VBool (i `mod` 2 == 0))
+         , ("valE",  VEnum "Cell" (fromIntegral (i `mod` 3)))
+         , ("en1",   VBool (i `mod` 4 /= 3))
+         , ("en2",   VBool (i `mod` 3 /= 1))
+         , ("shift", VBool (i `mod` 5 == 4))
+         ]
+     | i <- [0 .. 49]
+     ]
+
+buildRingBufferInputs :: [Map String KVal]
+buildRingBufferInputs =
+  [ Map.fromList
+      [ ("sample", VFixed64 10000 (fromIntegral ((i * 37 - 500) * 100)))
+      , ("push",   VBool (i `mod` 5 /= 2))
+      ]
+  | i <- [0 :: Int .. 49]
+  ]
+
+buildMicroStepSortInputs :: [Map String KVal]
+buildMicroStepSortInputs =
+  let unsorted :: [Int32]
+      unsorted = [42, -7, maxBound, 0, 13, minBound, 13, -1, 99, -1000, 5, 0]
+      mk en ix val st = Map.fromList
+        [ ("load_en",  VBool en)
+        , ("load_idx", VI32 ix)
+        , ("load_val", VI32 val)
+        , ("start",    VBool st)
+        ]
+      loadTicks = [ mk True (fromIntegral i) v False | (i, v) <- zip [0 :: Int ..] unsorted ]
+      startTick = [ mk False 0 0 True ]
+      sortTicks = replicate 82 (mk False 0 0 False)
+  in loadTicks ++ startTick ++ sortTicks
+
+buildLargeMemInputs :: [Map String KVal]
+buildLargeMemInputs =
+  [ Map.fromList
+      [ ("pos",       VI32 (if i `mod` 9 == 0 then -1 else if i `mod` 9 == 8 then 225 else fromIntegral ((i * 17) `mod` 225)))
+      , ("stone",     VEnum "Stone" (fromIntegral (1 + (i `mod` 2))))
+      , ("node_idx",  VI32 (if i `mod` 7 == 0 then 4096 else fromIntegral ((i * 131) `mod` 4096)))
+      , ("reward",    VI64 (fromIntegral (i * 1000 - 15000)))
+      , ("place",     VBool (i `mod` 4 /= 3))
+      , ("clear_row", VBool (i `mod` 10 == 9))
+      ]
+  | i <- [0 :: Int .. 44]
+  ]
+
+-- | Format the canonical expected output lines (outputs per tick + final state
+-- + final memory images) produced by the Haskell reference interpreter,
+-- INCLUDING mid-stream rollback replay at tick 25 (ticks 25..34 executed twice
+-- from snapshot at tick 25).
+runHaskellReferenceLinesWith :: KValidateOptions -> KernelSpec -> [Map String KVal] -> Either [String] [String]
+runHaskellReferenceLinesWith vopts rawSpec inputs = do
+  spec <- validateKernelWith vopts rawSpec
   let st0 = kernelInitState spec
   stepAll spec 0 st0 Nothing inputs []
   where
-    fmtMap fields mp = unwords [ formatKVal (mp Map.! nm) | nm <- fields ]
+    fmtLine pfx [] = pfx
+    fmtLine pfx xs = pfx ++ " " ++ unwords xs
+    fmtVals fields mp = [ formatKVal (mp Map.! nm) | nm <- fields ]
     outNames spec = map koName (ksOutputs spec)
     regNames spec = map krName (ksRegs spec)
 
     stepAll spec _ st _ [] acc =
-      Right (reverse (("FINAL " ++ fmtMap (regNames spec) st) : acc))
+      let finalLine = fmtLine "FINAL" (fmtVals (regNames spec) (kstRegs st))
+          memLines  = [ fmtLine ("MEM " ++ kmName m)
+                          [ formatKVal v | v <- V.toList (kstMems st Map.! kmName m) ]
+                      | m <- ksMems spec
+                      ]
+      in Right (reverse acc ++ [finalLine] ++ memLines)
     stepAll spec idx st mSnap (x : xs) acc =
       let snapNow = if idx == (25 :: Int) then Just st else mSnap
       in case evalKernelStep spec st x of
            Left err -> Left [err]
            Right (st', out) ->
-             let line = "TICK " ++ show idx ++ " " ++ fmtMap (outNames spec) out
+             let line = fmtLine ("TICK " ++ show idx) (fmtVals (outNames spec) out)
              in if idx == 34
                   then case snapNow of
                          Nothing -> stepAll spec (idx + 1) st' Nothing xs (line : acc)
@@ -710,7 +1185,7 @@ runHaskellReferenceLines rawSpec inputs = do
                            case replayCheck spec savedSt (take 10 (drop 25 inputs)) of
                              Left err -> Left [err]
                              Right stReplay
-                               | stReplay == st' -> stepAll spec (idx + 1) st' Nothing xs (line : acc)
+                               | kStateBitEq stReplay st' -> stepAll spec (idx + 1) st' Nothing xs (line : acc)
                                | otherwise -> Left ["Haskell rollback replay state mismatch"]
                   else stepAll spec (idx + 1) st' snapNow xs (line : acc)
 
@@ -727,7 +1202,7 @@ writeInputsFile fp spec inputs = do
 
 -- | Generate a standalone C99 test harness that reads inputs.txt, runs ticks
 -- with mid-stream memcpy snapshot/restore verification at tick 25, and prints
--- exact canonical output lines.
+-- exact canonical output lines (including every final memory image).
 renderC99Harness :: KernelSpec -> C99Output -> String
 renderC99Harness spec c99 =
   let name      = ksName spec
@@ -735,6 +1210,7 @@ renderC99Harness spec c99 =
       readFields = concatMap renderCRead (ksInputs spec)
       printOuts  = concatMap (renderCPrint "out.") (outPairs spec)
       printRegs  = concatMap (renderCPrint "st.") (regPairs spec)
+      printMems  = concatMap renderCMemPrint (ksMems spec)
   in unlines $
        [ "#include <inttypes.h>"
        , "#include <stdbool.h>"
@@ -759,11 +1235,13 @@ renderC99Harness spec c99 =
        , "  printf(\" %016\" PRIx64, bits);"
        , "}"
        , ""
+       , "static " ++ name ++ "_State st;"
+       , "static " ++ name ++ "_State saved_st;"
+       , "static " ++ name ++ "_State st_after;"
+       , "static " ++ name ++ "_Input inputs[512];"
+       , ""
        , "int main(int argc, char **argv) {"
        , "  FILE *fp;"
-       , "  " ++ name ++ "_State st;"
-       , "  " ++ name ++ "_State saved_st;"
-       , "  " ++ name ++ "_Input inputs[512];"
        , "  int n = 0, i;"
        , "  if (argc < 2) return 2;"
        , "  fp = fopen(argv[1], \"r\");"
@@ -787,7 +1265,6 @@ renderC99Harness spec c99 =
        ++ printOuts
        ++ [ "    printf(\"\\n\");"
           , "    if (i == 34 && n >= 35) {"
-          , "      " ++ name ++ "_State st_after;"
           , "      int j;"
           , "      memcpy(&st_after, &st, " ++ lowerName ++ "_snapshot_size());"
           , "      memcpy(&st, &saved_st, " ++ lowerName ++ "_snapshot_size());"
@@ -804,8 +1281,9 @@ renderC99Harness spec c99 =
           , "  printf(\"FINAL\");"
           ]
        ++ printRegs
-       ++ [ "  printf(\"\\n\");"
-          , "  return 0;"
+       ++ [ "  printf(\"\\n\");" ]
+       ++ printMems
+       ++ [ "  return 0;"
           , "}"
           ]
   where
@@ -834,6 +1312,16 @@ renderC99Harness spec c99 =
     renderCPrint pfx (nm, KFixed64 _)   = ["    printf(\" %\" PRId64, " ++ pfx ++ nm ++ ");"]
     renderCPrint pfx (nm, KF64)         = ["    print_f64(" ++ pfx ++ nm ++ ");"]
 
+    renderCMemPrint :: KMemDecl -> [String]
+    renderCMemPrint m =
+      [ "  printf(\"MEM " ++ kmName m ++ "\");"
+      , "  for (i = 0; i < " ++ show (kmSize m) ++ "; ++i) {"
+      ]
+      ++ renderCPrint ("st." ++ kmName m ++ "[i]") ("", kmType m)
+      ++ [ "  }"
+         , "  printf(\"\\n\");"
+         ]
+
 type KOutOrReg = (String, KType)
 
 outPairs :: KernelSpec -> [KOutOrReg]
@@ -852,6 +1340,9 @@ renderRustHarness spec =
         ]
       fmtOuts = [ "        print!(\" {}\", " ++ rustFmtVal ("out." ++ nm) ty ++ ");" | (nm, ty) <- outPairs spec ]
       fmtRegs = [ "    print!(\" {}\", " ++ rustFmtVal ("st." ++ nm) ty ++ ");" | (nm, ty) <- regPairs spec ]
+      fmtMems = concatMap renderRustMemPrint (ksMems spec)
+      cmpRegs = [ rustCmpScalar ("a." ++ krName r) ("b." ++ krName r) (krType r) | r <- ksRegs spec ]
+      cmpMems = [ rustCmpMem ("a." ++ kmName m) ("b." ++ kmName m) (kmType m) | m <- ksMems spec ]
   in unlines $
        [ "mod kernel;"
        , "use kernel::*;"
@@ -867,15 +1358,27 @@ renderRustHarness spec =
        , "    }"
        , "}"
        , ""
-       , "fn main() {"
-       , "    let path = env::args().nth(1).expect(\"missing input path\");"
-       , "    let content = fs::read_to_string(path).expect(\"read inputs\");"
-       , "    let mut inputs: Vec<Input> = Vec::new();"
-       , "    for line in content.lines() {"
-       , "        let parts: Vec<&str> = line.split_whitespace().collect();"
-       , "        if parts.is_empty() { continue; }"
-       , "        inputs.push(Input {"
+       , "#[allow(dead_code)]"
+       , "fn f64_bit_eq(a: f64, b: f64) -> bool {"
+       , "    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()"
+       , "}"
+       , ""
+       , "fn assert_state_bit_eq(a: &State, b: &State) {"
+       , "    let _ = (a, b);"
        ]
+       ++ cmpRegs
+       ++ cmpMems
+       ++ [ "}"
+          , ""
+          , "fn main() {"
+          , "    let path = env::args().nth(1).expect(\"missing input path\");"
+          , "    let content = fs::read_to_string(path).expect(\"read inputs\");"
+          , "    let mut inputs: Vec<Input> = Vec::new();"
+          , "    for line in content.lines() {"
+          , "        let parts: Vec<&str> = line.split_whitespace().collect();"
+          , "        if parts.is_empty() { continue; }"
+          , "        inputs.push(Input {"
+          ]
        ++ parseInFields
        ++ [ "        });"
           , "    }"
@@ -894,16 +1397,17 @@ renderRustHarness spec =
           , "            for j in 25..=34 {"
           , "                let _ = k.step(&inputs[j]);"
           , "            }"
-          , "            assert_eq!(k.snapshot(), st_after, \"Rust snapshot/restore rollback mismatch\");"
+          , "            assert_state_bit_eq(&k.snapshot(), &st_after);"
           , "        }"
           , "    }"
           , "    let st = k.state();"
+          , "    let _ = st;"
           , "    print!(\"FINAL\");"
           ]
        ++ fmtRegs
-       ++ [ "    println!();"
-          , "}"
-          ]
+       ++ [ "    println!();" ]
+       ++ fmtMems
+       ++ [ "}" ]
   where
     rustParseField idx KBool        = "parts[" ++ show idx ++ "] != \"0\""
     rustParseField idx KI32         = "parts[" ++ show idx ++ "].parse::<i32>().unwrap()"
@@ -919,8 +1423,21 @@ renderRustHarness spec =
     rustFmtVal expr KF64         = "fmt_f64(" ++ expr ++ ")"
     rustFmtVal expr (KEnum _ _)  = expr ++ ".tag()"
 
+    rustCmpScalar a b KF64 = "    assert!(f64_bit_eq(" ++ a ++ ", " ++ b ++ "), \"Rust f64 rollback mismatch\");"
+    rustCmpScalar a b _    = "    assert_eq!(" ++ a ++ ", " ++ b ++ ", \"Rust rollback mismatch\");"
+
+    rustCmpMem a b KF64 = "    for (x, y) in " ++ a ++ ".iter().zip(" ++ b ++ ".iter()) { assert!(f64_bit_eq(*x, *y), \"Rust f64 mem rollback mismatch\"); }"
+    rustCmpMem a b _    = "    assert_eq!(" ++ a ++ ", " ++ b ++ ", \"Rust mem rollback mismatch\");"
+
+    renderRustMemPrint m =
+      [ "    print!(\"MEM " ++ kmName m ++ "\");"
+      , "    for &v in st." ++ kmName m ++ ".iter() { print!(\" {}\", " ++ rustFmtVal "v" (kmType m) ++ "); }"
+      , "    println!();"
+      ]
+
 -- | Generate a standalone Node.js ES-module harness that executes the emitted
--- WebAssembly binary through the auto-generated JS wrapper, including snapshot/restore!
+-- WebAssembly binary through the auto-generated JS wrapper, including
+-- snapshot/restore and v2 @mems@/@roms@ accessor checks.
 renderNodeHarness :: KernelSpec -> String
 renderNodeHarness spec =
   let name = ksName spec
@@ -930,6 +1447,9 @@ renderNodeHarness spec =
         ]
       fmtOuts = [ jsFmtVal ("out." ++ nm) ty | (nm, ty) <- outPairs spec ]
       fmtRegs = [ jsFmtVal ("st." ++ nm) ty  | (nm, ty) <- regPairs spec ]
+      memChecks = concatMap renderJsMemChecks (ksMems spec)
+      romChecks = concatMap renderJsRomChecks (ksRoms spec)
+      printMems = concatMap renderJsMemPrint (ksMems spec)
   in unlines $
        [ "import fs from 'node:fs';"
        , "import { create" ++ name ++ " } from './wrapper.mjs';"
@@ -957,12 +1477,15 @@ renderNodeHarness spec =
           , "});"
           , ""
           , "const k = await create" ++ name ++ "(wasmBytes);"
-          , "let saved = null;"
+          ]
+       ++ memChecks
+       ++ romChecks
+       ++ [ "let saved = null;"
           , "for (let i = 0; i < inputs.length; i++) {"
           , "  if (i === 25) saved = k.snapshot();"
           , "  const out = k.step(inputs[i]);"
           , "  const vals = [" ++ concatWith ", " fmtOuts ++ "];"
-          , "  console.log(`TICK ${i} ${vals.join(' ')}`);"
+          , "  console.log(vals.length ? `TICK ${i} ${vals.join(' ')}` : `TICK ${i}`);"
           , "  if (i === 34 && inputs.length >= 35) {"
           , "    const snapAfter = k.snapshot();"
           , "    k.restore(saved);"
@@ -979,8 +1502,9 @@ renderNodeHarness spec =
           , "}"
           , "const st = k.getState();"
           , "const finalVals = [" ++ concatWith ", " fmtRegs ++ "];"
-          , "console.log(`FINAL ${finalVals.join(' ')}`);"
+          , "console.log(finalVals.length ? `FINAL ${finalVals.join(' ')}` : 'FINAL');"
           ]
+       ++ printMems
   where
     jsParseField idx KBool        = "(p[" ++ show idx ++ "] !== '0')"
     jsParseField idx KI32         = "Number(p[" ++ show idx ++ "])"
@@ -995,6 +1519,57 @@ renderNodeHarness spec =
     jsFmtVal expr KI64         = "String(" ++ expr ++ ")"
     jsFmtVal expr (KFixed64 _) = "String(" ++ expr ++ ")"
     jsFmtVal expr KF64         = "f64ToStr(" ++ expr ++ ")"
+
+    renderJsMemChecks m =
+      let nm = kmName m
+          n  = show (kmSize m)
+          ty = kmType m
+          dfltStr = show (formatKVal (kmDefault m))
+          probeVal = case ty of
+            KBool        -> "false"
+            KI32         -> "7"
+            KEnum _ _    -> "0"
+            KI64         -> "7n"
+            KFixed64 _   -> "7n"
+            KF64         -> "3.5"
+      in [ "{"
+         , "  const acc = k.mems." ++ nm ++ ";"
+         , "  if (acc.length !== " ++ n ++ ") throw new Error('mem length mismatch for " ++ nm ++ "');"
+         , "  if (" ++ jsFmtVal "acc.get(-1)" ty ++ " !== " ++ dfltStr ++ ") throw new Error('mem OOB(-1) default mismatch for " ++ nm ++ "');"
+         , "  if (" ++ jsFmtVal ("acc.get(" ++ n ++ ")") ty ++ " !== " ++ dfltStr ++ ") throw new Error('mem OOB(N) default mismatch for " ++ nm ++ "');"
+         , "  const snap0 = k.snapshot();"
+         , "  acc.set(0, " ++ probeVal ++ ");"
+         , "  acc.set(-1, " ++ probeVal ++ ");"
+         , "  acc.set(" ++ n ++ ", " ++ probeVal ++ ");"
+         , "  if (" ++ jsFmtVal "acc.get(0)" ty ++ " !== " ++ jsFmtVal probeVal ty ++ ") throw new Error('mem set/get mismatch for " ++ nm ++ "');"
+         , "  k.restore(snap0);"
+         , "}"
+         ]
+
+    renderJsRomChecks r =
+      let nm = kroName r
+          n  = show (length (kroValues r))
+          ty = kroType r
+          dfltStr = show (formatKVal (kroDefault r))
+          v0Str   = show (formatKVal (head (kroValues r)))
+      in [ "{"
+         , "  const acc = k.roms." ++ nm ++ ";"
+         , "  if (acc.length !== " ++ n ++ ") throw new Error('rom length mismatch for " ++ nm ++ "');"
+         , "  if (" ++ jsFmtVal "acc.get(0)" ty ++ " !== " ++ v0Str ++ ") throw new Error('rom get(0) mismatch for " ++ nm ++ "');"
+         , "  if (" ++ jsFmtVal "acc.get(-1)" ty ++ " !== " ++ dfltStr ++ ") throw new Error('rom OOB(-1) default mismatch for " ++ nm ++ "');"
+         , "  if (acc.toArray().length !== " ++ n ++ ") throw new Error('rom toArray length mismatch for " ++ nm ++ "');"
+         , "}"
+         ]
+
+    renderJsMemPrint m =
+      let nm = kmName m
+          ty = kmType m
+      in [ "{"
+         , "  const arr = st." ++ nm ++ ";"
+         , "  const formatted = arr.map((v) => " ++ jsFmtVal "v" ty ++ ");"
+         , "  console.log(`MEM " ++ nm ++ " ${formatted.join(' ')}`);"
+         , "}"
+         ]
 
     concatWith _ []       = ""
     concatWith _ [x]      = x
@@ -1018,14 +1593,17 @@ runCmdChecked desc exe args = do
       >> error "unreachable"
 
 verifyFourBackends :: String -> KernelSpec -> [Map String KVal] -> IO ()
-verifyFourBackends tag rawSpec inputs = withTempDir ("diff-" ++ tag) $ \dir -> do
-  spec     <- expectRight (tag ++ " validateKernel") (validateKernel rawSpec)
-  refLines <- expectRight (tag ++ " Haskell reference") (runHaskellReferenceLines spec inputs)
-  c99      <- expectRight (tag ++ " emitC99") (emitC99 spec)
-  c99Free  <- expectRight (tag ++ " emitC99 freestanding") (emitC99With freestandingC99Options spec)
-  rustSrc  <- expectRight (tag ++ " emitRust std") (emitRust defaultRustOptions spec)
-  rustNoSt <- expectRight (tag ++ " emitRust no_std") (emitRust (defaultRustOptions { roNoStd = True }) spec)
-  wasmOut  <- expectRight (tag ++ " emitWasm") (emitWasm spec)
+verifyFourBackends = verifyFourBackendsWith defaultValidateOptions
+
+verifyFourBackendsWith :: KValidateOptions -> String -> KernelSpec -> [Map String KVal] -> IO ()
+verifyFourBackendsWith vopts tag rawSpec inputs = withTempDir ("diff-" ++ tag) $ \dir -> do
+  spec     <- expectRight (tag ++ " validateKernel") (validateKernelWith vopts rawSpec)
+  refLines <- expectRight (tag ++ " Haskell reference") (runHaskellReferenceLinesWith vopts spec inputs)
+  c99      <- expectRight (tag ++ " emitC99") (emitC99WithValidation vopts defaultC99Options spec)
+  c99Free  <- expectRight (tag ++ " emitC99 freestanding") (emitC99WithValidation vopts freestandingC99Options spec)
+  rustSrc  <- expectRight (tag ++ " emitRust std") (emitRustWithValidation vopts defaultRustOptions spec)
+  rustNoSt <- expectRight (tag ++ " emitRust no_std") (emitRustWithValidation vopts (defaultRustOptions { roNoStd = True }) spec)
+  wasmOut  <- expectRight (tag ++ " emitWasm") (emitWasmWithValidation vopts spec)
 
   -- Sanity check generated text artifacts
   assertBool "C99 header has STDC FP_CONTRACT OFF in source" ("#pragma STDC FP_CONTRACT OFF" `isInfixOf` c99Source c99)
@@ -1033,6 +1611,10 @@ verifyFourBackends tag rawSpec inputs = withTempDir ("diff-" ++ tag) $ \dir -> d
   assertBool "Wasm magic header \\0asm" (BL.take 4 (woWasmBytes wasmOut) == BL.pack [0x00, 0x61, 0x73, 0x6D])
   assertBool "WAT starts with module" ("(module" `isInfixOf` woWatText wasmOut)
   assertBool "TS decl exports create function" (("create" ++ ksName spec) `isInfixOf` woTsDecl wasmOut)
+  unless (null (ksMems spec)) $
+    assertBool "TS decl exposes mems accessors" ("readonly mems:" `isInfixOf` woTsDecl wasmOut)
+  unless (null (ksRoms spec)) $
+    assertBool "TS decl exposes roms accessors" ("readonly roms:" `isInfixOf` woTsDecl wasmOut)
 
   let inFile = dir </> "inputs.txt"
   writeInputsFile inFile spec inputs
@@ -1169,7 +1751,7 @@ checkUndefinedSymbols ctxLabel nmExe obj = do
     assertFailure (ctxLabel ++ ": freestanding object references non-allowlisted symbols: " ++ show bad)
 
 differentialUnitTests :: Test
-differentialUnitTests = TestLabel "AFSM.Codegen (4-Way Differential Verification)" $ TestList
+differentialUnitTests = TestLabel "AFSM.Codegen (5-Way Differential Verification)" $ TestList
   [ TestCase $
       verifyFourBackends "torture" tortureKernel buildTortureInputs
 
@@ -1192,6 +1774,45 @@ differentialUnitTests = TestLabel "AFSM.Codegen (4-Way Differential Verification
                 ]
             ]
       verifyFourBackends "composed-risk" composed inputs
+
+  , TestCase $
+      verifyFourBackends "array-edge-cases" arrayEdgeCasesKernel buildArrayEdgeCasesInputs
+
+  , TestCase $
+      verifyFourBackends "ring-buffer-avg" ringBufferAvgKernel buildRingBufferInputs
+
+  , TestCase $ do
+      let inps = buildMicroStepSortInputs
+      (finalSt, outs) <- expectRight "microStepSort eval" (evalKernelStream microStepSortKernel inps)
+      let lastOut = last outs
+      assertEqual "sort finished (busy == False)" (Just (VBool False)) (Map.lookup "busy" lastOut)
+      assertEqual "sort produced sorted array" (Just (VBool True)) (Map.lookup "is_sorted" lastOut)
+      assertEqual "final sorted elements"
+        [VI32 minBound, VI32 (-1000), VI32 (-7), VI32 (-1), VI32 0, VI32 0, VI32 5, VI32 13, VI32 13, VI32 42, VI32 99, VI32 maxBound]
+        (V.toList (kstMems finalSt Map.! "arr"))
+      verifyFourBackends "micro-step-sort" microStepSortKernel inps
+
+  , TestCase $ do
+      composed <- expectRight "composeKernels v2"
+                    (composeKernels "ComposedV2" v2Stage1Kernel v2Stage2Kernel [("sum", "v")])
+      let inps =
+            [ Map.fromList
+                [ ("x",   VI32 (fromIntegral (i * 3 - 20)))
+                , ("idx", VI32 (fromIntegral ((i `mod` 6) - 1)))
+                , ("pos", VI32 (fromIntegral (i `mod` 5)))
+                ]
+            | i <- [0 :: Int .. 39]
+            ]
+      verifyFourBackends "composed-v2" composed inps
+
+  , TestCase $ do
+      let bigOpts = KValidateOptions (1024 * 1024)
+      wasmOut <- expectRight "emitWasm largeMemKernel" (emitWasmWithValidation bigOpts largeMemKernel)
+      assertBool "Wasm binary for >64KiB kernel stays compact (< 4 KiB, loop-based)"
+        (BL.length (woWasmBytes wasmOut) < 4096)
+      assertBool "Wasm layout uses >= 2 memory pages for >64KiB state"
+        (wlMemoryPages (woLayout wasmOut) >= 2)
+      verifyFourBackendsWith bigOpts "large-mem-gomoku" largeMemKernel buildLargeMemInputs
   ]
 
 --------------------------------------------------------------------------------

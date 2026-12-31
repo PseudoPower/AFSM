@@ -25,10 +25,8 @@ import AFSM
 --------------------------------------------------------------------------------
 
 orderPricer :: KernelSpec
-orderPricer = KernelSpec
-  { ksName  = "OrderPricer"
-  , ksEnums = []
-  , ksInputs =
+orderPricer = (emptyKernel "OrderPricer")
+  { ksInputs =
       [ KField "price" (KFixed64 10000) -- scaled 1e4 (e.g. 100.2500 -> 1002500)
       , KField "qty"   (KFixed64 10000) -- signed quantity (+buy / -sell)
       ]
@@ -41,9 +39,8 @@ orderPricer = KernelSpec
   }
 
 riskBreaker :: KernelSpec
-riskBreaker = KernelSpec
-  { ksName  = "RiskBreaker"
-  , ksEnums = [("BreakerState", ["Armed", "Tripped"])]
+riskBreaker = (emptyKernel "RiskBreaker")
+  { ksEnums = [("BreakerState", ["Armed", "Tripped"])]
   , ksInputs =
       [ KField "notional" (KFixed64 10000)
       , KField "limit"    (KFixed64 10000)
